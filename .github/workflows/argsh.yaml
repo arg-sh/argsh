@@ -262,6 +262,25 @@ jobs:
           # other text, also the rest of line 3, is compared. The check only
           # warns: the release job puts the new file into its release pull
           # request. An error of the check itself fails the step.
+          # The normalization replaces the two values whole, so it would also
+          # hide an expansion such as "$(...)" in them. So both values must be
+          # literal first: a commit sha, a git describe output, or a ref name
+          # such as main, v1.2.3 or 1/merge.
+          for _f in "${RUNNER_TEMP}/argsh.min.sh.committed" argsh.min.sh; do
+            _l3="$(sed -n 3p "${_f}")" || {
+              echo "::error::cannot read ${_f}"
+              exit 1
+            }
+            for _var in ARGSH_COMMIT_SHA ARGSH_VERSION; do
+              [[ "${_l3}" == *"${_var}=\""* ]] || continue
+              _val="${_l3#*"${_var}=\""}"
+              _val="${_val%%\"*}"
+              [[ "${_val}" =~ ^[A-Za-z0-9._+/-]*$ ]] || {
+                echo "::error::${_var} on line 3 of ${_f} is not a literal value"
+                exit 1
+              }
+            done
+          done
           _norm='3s/ARGSH_COMMIT_SHA="[^"]*"/ARGSH_COMMIT_SHA="-"/;3s/ARGSH_VERSION="[^"]*"/ARGSH_VERSION="-"/'
           sed "${_norm}" "${RUNNER_TEMP}/argsh.min.sh.committed" >"${RUNNER_TEMP}/committed.norm" || {
             echo "::error::cannot read the committed argsh.min.sh"

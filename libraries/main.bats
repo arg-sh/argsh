@@ -1974,7 +1974,7 @@ EOF
 }
 
 @test "ARGSH_TRACE: a stop keeps the wrappers that the script defined around the hooks" {
-  local _tmp _script _own
+  local _tmp _script _own _t
   _tmp="$(mktemp -d)"
   _script="${_tmp}/script.sh"
 
@@ -1983,37 +1983,95 @@ EOF
   # the DEBUG wrapper counts its calls. After a source with ARGSH_TRACE
   # unset, the wrappers still run and nothing writes to the trace. Without
   # an argument, the traps of the init stay as they are. With "own", the
-  # script sets its own EXIT trap that calls the wrapper.
+  # script sets its own EXIT trap that calls the wrapper. With "exit-only",
+  # the script wraps only the EXIT hook: the stop removes the DEBUG trap of
+  # the init and keeps its EXIT trap.
   cat >"${_script}" <<'EOF'
 export ARGSH_TRACE="${2}"
 source "${1}/trace.sh"
 __argsh_trace_init "Alice"
 eval "saved_exit_hook() $(declare -f __argsh_trace_exit_hook | tail -n +2)"
-eval "saved_debug_hook() $(declare -f __argsh_trace_debug_hook | tail -n +2)"
 __argsh_trace_exit_hook() { echo "cleanup ran"; saved_exit_hook "$@"; }
-__argsh_trace_debug_hook() { debug_calls=$(( ${debug_calls:-0} + 1 )); saved_debug_hook; }
+if [[ "${3:-}" != "exit-only" ]]; then
+  eval "saved_debug_hook() $(declare -f __argsh_trace_debug_hook | tail -n +2)"
+  __argsh_trace_debug_hook() { debug_calls=$(( ${debug_calls:-0} + 1 )); saved_debug_hook; }
+fi
 [[ "${3:-}" != "own" ]] || trap '__argsh_trace_exit_hook "$?"' EXIT
 unset ARGSH_TRACE
 source "${1}/trace.sh"
+trap -p DEBUG >"${2}.debug"
+trap -p EXIT >"${2}.exit"
 wc -l <"${2}" >"${2}.lines"
 debug_calls=0
 traced() { :; }
 traced
 echo "debug calls after the stop: ${debug_calls}"
 EOF
-  for _own in "" "own"; do
+  for _own in "" "own" "exit-only"; do
+    _t="${_tmp}/trace${_own}.md"
     status=0
-    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_tmp}/trace${_own}.md" "${_own}" \
+    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_t}" "${_own}" \
       >"${stdout}" 2>"${stderr}" || status=$?
     assert "${status}" -eq 0
     is_empty stderr
     grep -qxF "cleanup ran" "${stdout}"
-    if grep -qxF "debug calls after the stop: 0" "${stdout}"; then
+    if [[ "${_own}" == "exit-only" ]]; then
+      [[ ! -s "${_t}.debug" ]] || {
+        echo "mode '${_own}': the DEBUG trap of the init is still set"; false
+      }
+      grep -qxF "trap -- '__argsh_trace_exit_hook \$?' EXIT" "${_t}.exit"
+    elif grep -qxF "debug calls after the stop: 0" "${stdout}"; then
       echo "mode '${_own}': the DEBUG wrapper does not run after the stop"; false
     fi
-    assert "$(wc -l <"${_tmp}/trace${_own}.md")" -eq "$(cat "${_tmp}/trace${_own}.md.lines")"
-    if grep -q '## Summary' "${_tmp}/trace${_own}.md"; then
+    assert "$(wc -l <"${_t}")" -eq "$(cat "${_t}.lines")"
+    if grep -q '## Summary' "${_t}"; then
       echo "mode '${_own}': the saved exit hook still writes to the trace"; false
+    fi
+  done
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a stop after the script removed the DEBUG hook turns the trace off" {
+  local _tmp _script _mode _t
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/script.sh"
+
+  # After the init, the script sets its own DEBUG trap and removes the DEBUG
+  # hook. The EXIT trap still calls the EXIT hook: without an argument it is
+  # the trap of the init, with "chained" the script chains a cleanup into
+  # it. A source with ARGSH_TRACE unset turns the trace off, so the EXIT
+  # hook writes nothing.
+  cat >"${_script}" <<'EOF'
+export ARGSH_TRACE="${2}"
+source "${1}/trace.sh"
+__argsh_trace_init "Alice"
+trap ': own debug trap' DEBUG
+unset -f __argsh_trace_debug_hook
+[[ "${3:-}" != "chained" ]] || trap 'echo "cleanup ran"; __argsh_trace_exit_hook $?' EXIT
+unset ARGSH_TRACE
+source "${1}/trace.sh"
+trap -p DEBUG
+trap -p EXIT >"${2}.exit"
+EOF
+  for _mode in "" "chained"; do
+    _t="${_tmp}/trace${_mode}.md"
+    status=0
+    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_t}" "${_mode}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    is_empty stderr
+    grep -qxF "trap -- ': own debug trap' DEBUG" "${stdout}"
+    if [[ "${_mode}" == "chained" ]]; then
+      grep -qxF "trap -- 'echo \"cleanup ran\"; __argsh_trace_exit_hook \$?' EXIT" "${_t}.exit"
+      grep -qxF "cleanup ran" "${stdout}"
+    else
+      [[ ! -s "${_t}.exit" ]] || {
+        echo "the EXIT trap of the init is still set:"; cat "${_t}.exit"; false
+      }
+    fi
+    if grep -q '## Summary' "${_t}"; then
+      echo "mode '${_mode}': the EXIT hook still writes to the trace"; cat "${_t}"; false
     fi
   done
 
@@ -2213,14 +2271,21 @@ main() {
 main "${@}"
 EOF
 
-  # :usage sets the flag. The help exits with status 0.
-  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
-    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" --verbose \
-    >"${stdout}" 2>"${stderr}" || status=$?
-  assert "${status}" -eq 0
-  is_empty stderr
-  grep -qxF "verbose=1" "${stdout}"
-  contains "Available Commands:" stdout
+  # :usage sets the flag, in the long and the short form. The help exits
+  # with status 0.
+  local _flag
+  for _flag in --verbose -v; do
+    status=0
+    env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+      bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_flag}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    is_empty stderr
+    grep -qxF "verbose=1" "${stdout}" || {
+      echo "${_flag}: verbose is not 1"; cat "${stdout}"; false
+    }
+    contains "Available Commands:" stdout
+  done
 
   rm -rf "${_tmp}"
 }
