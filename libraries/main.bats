@@ -1867,11 +1867,16 @@ YAML
     __argsh_trace_init "Alice"
     unset ARGSH_TRACE
     source "${BATS_TEST_DIRNAME}/trace.sh"
+    trap -p DEBUG >"${_tmp}/traps"
+    trap -p EXIT >>"${_tmp}/traps"
     wc -l <"${_trace}" >"${_tmp}/lines"
     traced() { :; }
     traced
   ) >"${stdout}" 2>"${stderr}" || status=$?
   assert "${status}" -eq 0
+  [[ ! -s "${_tmp}/traps" ]] || {
+    echo "a trap of the trace is still set:"; cat "${_tmp}/traps"; false
+  }
   assert "$(wc -l <"${_trace}")" -eq "$(cat "${_tmp}/lines")"
   if grep -q '## Summary' "${_trace}"; then
     echo "the EXIT trap of the trace is still set"; cat "${_trace}"; false
@@ -1932,7 +1937,9 @@ EOF
 
   # functrace: the init turned it on, so the source with ARGSH_TRACE unset
   # turns it off again, also after a second source with ARGSH_TRACE set. If
-  # the script turned it on before the init, it stays on.
+  # the script turned it on before the init, it stays on. In mode "again",
+  # the trace starts and stops twice, and the script turns functrace on
+  # between the two: the second stop does not turn it off.
   cat >"${_script}" <<'EOF'
 [[ "${3:-}" != "on" ]] || set -o functrace
 export ARGSH_TRACE="${2}"
@@ -1941,10 +1948,18 @@ __argsh_trace_init "Alice"
 [[ "${3:-}" != "twice" ]] || source "${1}/trace.sh"
 unset ARGSH_TRACE
 source "${1}/trace.sh"
+if [[ "${3:-}" == "again" ]]; then
+  set -o functrace
+  export ARGSH_TRACE="${2}"
+  source "${1}/trace.sh"
+  __argsh_trace_init "Bob"
+  unset ARGSH_TRACE
+  source "${1}/trace.sh"
+fi
 if [[ -o functrace ]]; then echo "functrace on"; else echo "functrace off"; fi
 EOF
   local _mode _want
-  for _mode in "off:" "off:twice" "on:on"; do
+  for _mode in "off:" "off:twice" "on:on" "on:again"; do
     _want="${_mode%%:*}"
     status=0
     env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_tmp}/ft.md" "${_mode#*:}" \
@@ -1953,6 +1968,53 @@ EOF
     grep -qxF "functrace ${_want}" "${stdout}" || {
       echo "mode '${_mode#*:}': want functrace ${_want}"; false
     }
+  done
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a stop keeps the wrappers that the script defined around the hooks" {
+  local _tmp _script _own
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/script.sh"
+
+  # After the init, the script saves the EXIT and DEBUG hooks under other
+  # names and defines wrappers around them. The EXIT wrapper runs a cleanup,
+  # the DEBUG wrapper counts its calls. After a source with ARGSH_TRACE
+  # unset, the wrappers still run and nothing writes to the trace. Without
+  # an argument, the traps of the init stay as they are. With "own", the
+  # script sets its own EXIT trap that calls the wrapper.
+  cat >"${_script}" <<'EOF'
+export ARGSH_TRACE="${2}"
+source "${1}/trace.sh"
+__argsh_trace_init "Alice"
+eval "saved_exit_hook() $(declare -f __argsh_trace_exit_hook | tail -n +2)"
+eval "saved_debug_hook() $(declare -f __argsh_trace_debug_hook | tail -n +2)"
+__argsh_trace_exit_hook() { echo "cleanup ran"; saved_exit_hook "$@"; }
+__argsh_trace_debug_hook() { debug_calls=$(( ${debug_calls:-0} + 1 )); saved_debug_hook; }
+[[ "${3:-}" != "own" ]] || trap '__argsh_trace_exit_hook "$?"' EXIT
+unset ARGSH_TRACE
+source "${1}/trace.sh"
+wc -l <"${2}" >"${2}.lines"
+debug_calls=0
+traced() { :; }
+traced
+echo "debug calls after the stop: ${debug_calls}"
+EOF
+  for _own in "" "own"; do
+    status=0
+    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_tmp}/trace${_own}.md" "${_own}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    is_empty stderr
+    grep -qxF "cleanup ran" "${stdout}"
+    if grep -qxF "debug calls after the stop: 0" "${stdout}"; then
+      echo "mode '${_own}': the DEBUG wrapper does not run after the stop"; false
+    fi
+    assert "$(wc -l <"${_tmp}/trace${_own}.md")" -eq "$(cat "${_tmp}/trace${_own}.md.lines")"
+    if grep -q '## Summary' "${_tmp}/trace${_own}.md"; then
+      echo "mode '${_own}': the saved exit hook still writes to the trace"; false
+    fi
   done
 
   rm -rf "${_tmp}"
@@ -2145,17 +2207,19 @@ main() {
     'verbose|v:+' "Verbose output"
   )
   :usage "Test CLI" "${@}"
+  echo "verbose=${verbose}"
   "${usage[@]}"
 }
 main "${@}"
 EOF
 
-  # The help exits with status 0.
+  # :usage sets the flag. The help exits with status 0.
   env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
     bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" --verbose \
     >"${stdout}" 2>"${stderr}" || status=$?
   assert "${status}" -eq 0
   is_empty stderr
+  grep -qxF "verbose=1" "${stdout}"
   contains "Available Commands:" stdout
 
   rm -rf "${_tmp}"

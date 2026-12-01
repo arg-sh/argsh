@@ -22,21 +22,28 @@ if [[ -z "${ARGSH_TRACE:-}" ]]; then
   # exist only if an earlier source had ARGSH_TRACE set, so a normal source
   # with tracing off does not start a subshell here.
   if declare -F __argsh_trace_debug_hook >/dev/null; then
+    # Turn the trace off: with an empty trace file, the hooks return at
+    # once. The hooks stay defined, so a trap that stays can call them, and
+    # a wrapper that the script defined around a hook keeps working.
+    # Without functrace, a sourced file cannot see or remove the DEBUG
+    # trap, so this also covers that trap.
+    __ARGSH_TRACE_FILE=""
     # Remove a DEBUG or EXIT trap only if it is exactly the trap that
-    # __argsh_trace_init set. A trap that the script set or changed stays,
-    # also if it calls a trace hook.
-    if [[ "$(trap -p DEBUG)" == "trap -- '__argsh_trace_debug_hook' DEBUG" ]]; then
+    # __argsh_trace_init set and its hook is still the hook of this file.
+    # A trap that the script set or changed stays, also if it calls a hook.
+    if [[ "$(trap -p DEBUG)" == "trap -- '__argsh_trace_debug_hook' DEBUG" ]] &&
+      [[ "$(declare -f __argsh_trace_debug_hook)" == "${__ARGSH_TRACE_HOOK_DEBUG:-}" ]]; then
       trap - DEBUG
-      # Turn functrace off again if __argsh_trace_init turned it on.
+      # If __argsh_trace_init turned functrace on, the stop turns it off,
+      # also if the script needs it later. A script that needs functrace
+      # after a stop must set it again.
       (( ! ${__ARGSH_TRACE_FUNCTRACE:-0} )) || set +o functrace
     fi
     __ARGSH_TRACE_FUNCTRACE=0
-    [[ "$(trap -p EXIT)" != "trap -- '__argsh_trace_exit_hook \$?' EXIT" ]] || trap - EXIT
-    # A trap that stays can still call a hook. The hooks become no-ops, so
-    # nothing writes to the old trace file. Without functrace, a sourced
-    # file cannot see or remove the DEBUG trap, so this also covers it.
-    __argsh_trace_debug_hook() { :; }
-    __argsh_trace_exit_hook() { :; }
+    if [[ "$(trap -p EXIT)" == "trap -- '__argsh_trace_exit_hook \$?' EXIT" ]] &&
+      [[ "$(declare -f __argsh_trace_exit_hook)" == "${__ARGSH_TRACE_HOOK_EXIT:-}" ]]; then
+      trap - EXIT
+    fi
   fi
   # No-op stubs — zero overhead when tracing is disabled.
   __argsh_trace_init()  { :; }
@@ -121,6 +128,8 @@ else
   # ── DEBUG trap ──────────────────────────────────────────────────────────
 
   __argsh_trace_debug_hook() {
+    # The trace is off after a stop.
+    [[ -n "${__ARGSH_TRACE_FILE:-}" ]] || return 0
     # Only trace at function boundaries: FUNCNAME[0] is this hook,
     # FUNCNAME[1] is the calling context. Track depth changes.
     local _depth=$(( ${#FUNCNAME[@]} - 2 ))  # subtract hook + main
@@ -227,6 +236,8 @@ else
 
   __argsh_trace_exit_hook() {
     local _exit_code="${1:-$?}"
+    # The trace is off after a stop.
+    [[ -n "${__ARGSH_TRACE_FILE:-}" ]] || return 0
     local _now
     _now="$(__argsh_trace_ms)"
     local _elapsed=$(( _now - __ARGSH_TRACE_START ))
@@ -241,4 +252,10 @@ else
       echo "- **Exit code**: ${_exit_code}"
     } 2>/dev/null >> "${__ARGSH_TRACE_FILE}" || :
   }
+
+  # The hooks as bash prints them. A stop removes a trap of
+  # __argsh_trace_init only while its hook is still this one, and not a
+  # wrapper that the script defined.
+  __ARGSH_TRACE_HOOK_DEBUG="$(declare -f __argsh_trace_debug_hook)"
+  __ARGSH_TRACE_HOOK_EXIT="$(declare -f __argsh_trace_exit_hook)"
 fi

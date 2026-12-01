@@ -256,13 +256,28 @@ jobs:
           }
           # The CI image runs the committed argsh.min.sh as its CLI, but the
           # next steps lint and test only the new file. So a difference
-          # between the committed file and the new file gets a warning. Line 3
-          # holds the commit sha and the version, which change in each build,
-          # so the check ignores it. The check only warns: the release job
-          # puts the new file into its release pull request.
-          if ! cmp -s <(sed 3d "${RUNNER_TEMP}/argsh.min.sh.committed") <(sed 3d argsh.min.sh); then
-            echo "::warning::the committed argsh.min.sh is not the minified libraries/. Run 'argsh minify' and commit argsh.min.sh."
-          fi
+          # between the committed file and the new file gets a warning. The
+          # values of ARGSH_COMMIT_SHA and ARGSH_VERSION on line 3 change in
+          # each build, so the check replaces only these two values. All
+          # other text, also the rest of line 3, is compared. The check only
+          # warns: the release job puts the new file into its release pull
+          # request. An error of the check itself fails the step.
+          _norm='3s/ARGSH_COMMIT_SHA="[^"]*"/ARGSH_COMMIT_SHA="-"/;3s/ARGSH_VERSION="[^"]*"/ARGSH_VERSION="-"/'
+          sed "${_norm}" "${RUNNER_TEMP}/argsh.min.sh.committed" >"${RUNNER_TEMP}/committed.norm" || {
+            echo "::error::cannot read the committed argsh.min.sh"
+            exit 1
+          }
+          sed "${_norm}" argsh.min.sh >"${RUNNER_TEMP}/built.norm" || {
+            echo "::error::cannot read the new argsh.min.sh"
+            exit 1
+          }
+          _rc=0
+          cmp -s "${RUNNER_TEMP}/committed.norm" "${RUNNER_TEMP}/built.norm" || _rc=$?
+          case "${_rc}" in
+            0) ;;
+            1) echo "::warning::the committed argsh.min.sh is not the minified libraries/. Run 'argsh minify' and commit argsh.min.sh." ;;
+            *) echo "::error::cmp failed with status ${_rc}"; exit 1 ;;
+          esac
       - name: Lint minified
         run: |
           docker run --rm \
