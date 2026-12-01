@@ -352,6 +352,34 @@ EOF
   rm -rf "${_tmp}"
 }
 
+@test "argsh::minify: a re-render keeps the mode of the existing output" {
+  local _tmp; _tmp="$(mktemp -d)"
+  minify_fixture "${_tmp}"
+  cat >"${_tmp}/bin/envsubst" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "envsubst (GNU gettext-runtime) 0.22"
+  exit 0
+fi
+content="$(cat)"
+printf '%s\n' "${content//'${data}'/${data}}"
+EOF
+  chmod +x "${_tmp}/bin/envsubst"
+  echo "previous artifact" >"${_tmp}/out"
+  chmod 640 "${_tmp}/out"
+
+  (
+    PATH="${_tmp}/bin:${PATH}" \
+      argsh::minify -t "${_tmp}/template" -o "${_tmp}/out" "${_tmp}/in.sh"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+
+  assert "${status}" -eq 0
+  is_empty stderr
+  grep -q "echo minified" "${_tmp}/out"
+  assert "$(stat -c '%a' "${_tmp}/out")" = "640"
+  rm -rf "${_tmp}"
+}
+
 @test "argsh::minify: failed template render leaves existing output untouched" {
   local _tmp; _tmp="$(mktemp -d)"
   minify_fixture "${_tmp}"
@@ -1722,4 +1750,556 @@ YAML
   }
 
   rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: unset does not end a script that contains trace.sh" {
+  # argsh.min.sh joins trace.sh with the other libraries into one script.
+  # A top-level return or exit in trace.sh ends that script early.
+  local _tmp _script
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/joined.sh"
+  {
+    cat "${BATS_TEST_DIRNAME}/trace.sh"
+    echo 'echo "after trace.sh"'
+  } >"${_script}"
+
+  # Run as a script, as `bash argsh.min.sh` does.
+  (
+    unset ARGSH_TRACE
+    bash "${_script}"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  contains "after trace.sh" stdout
+
+  # Sourced, as BATS_LOAD=argsh.min.sh does.
+  status=0
+  (
+    unset ARGSH_TRACE
+    # shellcheck disable=SC1090
+    source "${_script}"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  contains "after trace.sh" stdout
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a second source of trace.sh follows the current ARGSH_TRACE" {
+  local _tmp _trace
+  _tmp="$(mktemp -d)"
+  _trace="${_tmp}/trace.md"
+
+  # Unset: only the no-op stubs.
+  (
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    declare -F __argsh_trace_init __argsh_trace_args __argsh_trace_usage >/dev/null || {
+      echo "a no-op stub is missing"; exit 1
+    }
+    if declare -F __argsh_trace_debug_hook >/dev/null; then
+      echo "a trace function is defined with ARGSH_TRACE unset"; exit 1
+    fi
+    __argsh_trace_init
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stdout
+
+  # Set: the trace functions, and the second source resets the state.
+  status=0
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    __ARGSH_TRACE_STEP=5
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    declare -F __argsh_trace_debug_hook __argsh_trace_exit_hook >/dev/null || {
+      echo "a trace function is missing"; exit 1
+    }
+    [[ "${__ARGSH_TRACE_FILE}" == "${_trace}" ]] || { echo "wrong trace file"; exit 1; }
+    (( __ARGSH_TRACE_STEP == 0 )) || { echo "state not reset"; exit 1; }
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stdout
+
+  # Set, then unset: the second source puts the no-op stubs back.
+  status=0
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    __argsh_trace_init
+    __argsh_trace_args "Title"
+    __argsh_trace_usage "func" "cmd"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stdout
+  assert ! -f "${_trace}"
+
+  # Unset, then set: the second source replaces the stubs.
+  status=0
+  (
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    __argsh_trace_init "Alice"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  assert -f "${_trace}"
+  [[ "$(cat "${_trace}")" == *"# Process Trace"* ]] || {
+    echo "missing '# Process Trace' header"; cat "${_trace}"; false
+  }
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a source with ARGSH_TRACE unset after the init stops the trace" {
+  local _tmp _trace
+  _tmp="$(mktemp -d)"
+  _trace="${_tmp}/trace.md"
+
+  # The second source removes the DEBUG and EXIT traps of __argsh_trace_init.
+  # A later function call and the end of the shell add no lines to the trace.
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    __argsh_trace_init "Alice"
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    trap -p DEBUG >"${_tmp}/traps"
+    trap -p EXIT >>"${_tmp}/traps"
+    wc -l <"${_trace}" >"${_tmp}/lines"
+    traced() { :; }
+    traced
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  [[ ! -s "${_tmp}/traps" ]] || {
+    echo "a trap of the trace is still set:"; cat "${_tmp}/traps"; false
+  }
+  assert "$(wc -l <"${_trace}")" -eq "$(cat "${_tmp}/lines")"
+  if grep -q '## Summary' "${_trace}"; then
+    echo "the EXIT trap of the trace is still set"; cat "${_trace}"; false
+  fi
+
+  # Traps that the script set are not removed.
+  status=0
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    trap 'echo "own exit trap"' EXIT
+    trap ': own debug trap' DEBUG
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    trap -p DEBUG
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  contains "own exit trap" stdout
+  grep -qxF "trap -- ': own debug trap' DEBUG" "${stdout}"
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a re-source keeps a chained trap and the DEBUG trap of the script" {
+  local _tmp _script
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/script.sh"
+
+  # After the init, the script chains its own commands into the DEBUG and
+  # EXIT traps of the trace. A source with ARGSH_TRACE unset keeps both
+  # traps, the cleanup runs, and the chained hooks write nothing.
+  cat >"${_script}" <<'EOF'
+cleanup() { echo "cleanup ran"; }
+export ARGSH_TRACE="${2}"
+source "${1}/trace.sh"
+__argsh_trace_init "Alice"
+trap 'cleanup; __argsh_trace_exit_hook $?' EXIT
+trap ': own debug trap; __argsh_trace_debug_hook' DEBUG
+unset ARGSH_TRACE
+source "${1}/trace.sh"
+trap -p DEBUG
+trap -p EXIT
+wc -l <"${2}" >"${2}.lines"
+traced() { :; }
+traced
+EOF
+  env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_tmp}/chained.md" \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stderr
+  grep -qxF "trap -- ': own debug trap; __argsh_trace_debug_hook' DEBUG" "${stdout}"
+  grep -qxF "trap -- 'cleanup; __argsh_trace_exit_hook \$?' EXIT" "${stdout}"
+  grep -qxF "cleanup ran" "${stdout}"
+  assert "$(wc -l <"${_tmp}/chained.md")" -eq "$(cat "${_tmp}/chained.md.lines")"
+  if grep -q '## Summary' "${_tmp}/chained.md"; then
+    echo "the chained exit hook still writes to the trace"; cat "${_tmp}/chained.md"; false
+  fi
+
+  # functrace: the init turned it on, so the source with ARGSH_TRACE unset
+  # turns it off again, also after a second source with ARGSH_TRACE set. If
+  # the script turned it on before the init, it stays on. In mode "again",
+  # the trace starts and stops twice, and the script turns functrace on
+  # between the two: the second stop does not turn it off.
+  cat >"${_script}" <<'EOF'
+[[ "${3:-}" != "on" ]] || set -o functrace
+export ARGSH_TRACE="${2}"
+source "${1}/trace.sh"
+__argsh_trace_init "Alice"
+[[ "${3:-}" != "twice" ]] || source "${1}/trace.sh"
+unset ARGSH_TRACE
+source "${1}/trace.sh"
+if [[ "${3:-}" == "again" ]]; then
+  set -o functrace
+  export ARGSH_TRACE="${2}"
+  source "${1}/trace.sh"
+  __argsh_trace_init "Bob"
+  unset ARGSH_TRACE
+  source "${1}/trace.sh"
+fi
+if [[ -o functrace ]]; then echo "functrace on"; else echo "functrace off"; fi
+EOF
+  local _mode _want
+  for _mode in "off:" "off:twice" "on:on" "on:again"; do
+    _want="${_mode%%:*}"
+    status=0
+    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_tmp}/ft.md" "${_mode#*:}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    grep -qxF "functrace ${_want}" "${stdout}" || {
+      echo "mode '${_mode#*:}': want functrace ${_want}"; false
+    }
+  done
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a stop keeps the wrappers that the script defined around the hooks" {
+  local _tmp _script _own _t
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/script.sh"
+
+  # After the init, the script saves the EXIT and DEBUG hooks under other
+  # names and defines wrappers around them. The EXIT wrapper runs a cleanup,
+  # the DEBUG wrapper counts its calls. After a source with ARGSH_TRACE
+  # unset, the wrappers still run and nothing writes to the trace. Without
+  # an argument, the traps of the init stay as they are. With "own", the
+  # script sets its own EXIT trap that calls the wrapper. With "exit-only",
+  # the script wraps only the EXIT hook: the stop removes the DEBUG trap of
+  # the init and keeps its EXIT trap.
+  cat >"${_script}" <<'EOF'
+export ARGSH_TRACE="${2}"
+source "${1}/trace.sh"
+__argsh_trace_init "Alice"
+eval "saved_exit_hook() $(declare -f __argsh_trace_exit_hook | tail -n +2)"
+__argsh_trace_exit_hook() { echo "cleanup ran"; saved_exit_hook "$@"; }
+if [[ "${3:-}" != "exit-only" ]]; then
+  eval "saved_debug_hook() $(declare -f __argsh_trace_debug_hook | tail -n +2)"
+  __argsh_trace_debug_hook() { debug_calls=$(( ${debug_calls:-0} + 1 )); saved_debug_hook; }
+fi
+[[ "${3:-}" != "own" ]] || trap '__argsh_trace_exit_hook "$?"' EXIT
+unset ARGSH_TRACE
+source "${1}/trace.sh"
+trap -p DEBUG >"${2}.debug"
+trap -p EXIT >"${2}.exit"
+wc -l <"${2}" >"${2}.lines"
+debug_calls=0
+traced() { :; }
+traced
+echo "debug calls after the stop: ${debug_calls}"
+EOF
+  for _own in "" "own" "exit-only"; do
+    _t="${_tmp}/trace${_own}.md"
+    status=0
+    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_t}" "${_own}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    is_empty stderr
+    grep -qxF "cleanup ran" "${stdout}"
+    if [[ "${_own}" == "exit-only" ]]; then
+      [[ ! -s "${_t}.debug" ]] || {
+        echo "mode '${_own}': the DEBUG trap of the init is still set"; false
+      }
+      grep -qxF "trap -- '__argsh_trace_exit_hook \$?' EXIT" "${_t}.exit"
+    elif grep -qxF "debug calls after the stop: 0" "${stdout}"; then
+      echo "mode '${_own}': the DEBUG wrapper does not run after the stop"; false
+    fi
+    assert "$(wc -l <"${_t}")" -eq "$(cat "${_t}.lines")"
+    if grep -q '## Summary' "${_t}"; then
+      echo "mode '${_own}': the saved exit hook still writes to the trace"; false
+    fi
+  done
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a stop after the script removed the DEBUG hook turns the trace off" {
+  local _tmp _script _mode _t
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/script.sh"
+
+  # After the init, the script sets its own DEBUG trap and removes the DEBUG
+  # hook. The EXIT trap still calls the EXIT hook: without an argument it is
+  # the trap of the init, with "chained" the script chains a cleanup into
+  # it. A source with ARGSH_TRACE unset turns the trace off, so the EXIT
+  # hook writes nothing.
+  cat >"${_script}" <<'EOF'
+export ARGSH_TRACE="${2}"
+source "${1}/trace.sh"
+__argsh_trace_init "Alice"
+trap ': own debug trap' DEBUG
+unset -f __argsh_trace_debug_hook
+[[ "${3:-}" != "chained" ]] || trap 'echo "cleanup ran"; __argsh_trace_exit_hook $?' EXIT
+unset ARGSH_TRACE
+source "${1}/trace.sh"
+trap -p DEBUG
+trap -p EXIT >"${2}.exit"
+EOF
+  for _mode in "" "chained"; do
+    _t="${_tmp}/trace${_mode}.md"
+    status=0
+    env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_t}" "${_mode}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    is_empty stderr
+    grep -qxF "trap -- ': own debug trap' DEBUG" "${stdout}"
+    if [[ "${_mode}" == "chained" ]]; then
+      grep -qxF "trap -- 'echo \"cleanup ran\"; __argsh_trace_exit_hook \$?' EXIT" "${_t}.exit"
+      grep -qxF "cleanup ran" "${stdout}"
+    else
+      [[ ! -s "${_t}.exit" ]] || {
+        echo "the EXIT trap of the init is still set:"; cat "${_t}.exit"; false
+      }
+    fi
+    if grep -q '## Summary' "${_t}"; then
+      echo "mode '${_mode}': the EXIT hook still writes to the trace"; cat "${_t}"; false
+    fi
+  done
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: a trace file that cannot be written does not stop a set -e script" {
+  local _tmp _script
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/cli.sh"
+  cat >"${_script}" <<'EOF'
+source "${1}/trace.sh"
+source "${1}/args.sh"
+shift
+__argsh_trace_init "${@}"
+# The trace directory goes away after the init: no hook can write.
+[[ -z "${REMOVE_DIR:-}" ]] || rm -r "${REMOVE_DIR}"
+main::run() {
+  local name=""
+  local -a args=(
+    'name|n' "A name"
+  )
+  :args "Run" "${@}"
+  echo "name=${name}"
+}
+main() {
+  local -a usage=(
+    'run' "Run a command"
+  )
+  :usage "Test CLI" "${@}"
+  "${usage[@]}"
+}
+main "${@}"
+echo "end of script"
+EOF
+
+  # The directory of the trace file does not exist: the init cannot create
+  # the file, and the trace stays off.
+  ARGSH_TRACE="${_tmp}/missing/trace.md" ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --name Alice \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  contains "name=Alice" stdout
+  contains "end of script" stdout
+
+  status=0
+  ARGSH_TRACE="${_tmp}/missing/trace.md" ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --bogus \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "unknown flag: --bogus" stderr
+
+  # The trace file goes away after the init: the DEBUG, :usage, :args and
+  # EXIT hooks cannot write. They print nothing and keep the exit status.
+  status=0
+  mkdir "${_tmp}/gone"
+  ARGSH_TRACE="${_tmp}/gone/trace.md" REMOVE_DIR="${_tmp}/gone" ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --name Alice \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stderr
+  contains "name=Alice" stdout
+  contains "end of script" stdout
+
+  status=0
+  mkdir "${_tmp}/gone"
+  ARGSH_TRACE="${_tmp}/gone/trace.md" REMOVE_DIR="${_tmp}/gone" ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --bogus \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "unknown flag: --bogus" stderr
+
+  rm -rf "${_tmp}"
+}
+
+@test "ARGSH_TRACE: the :args trace without an args array closes its block" {
+  local _tmp _trace
+  _tmp="$(mktemp -d)"
+  _trace="${_tmp}/trace.md"
+
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    unset args
+    __argsh_trace_args "No args"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  # The opening and the closing fence, then the end of the details block.
+  assert "$(grep -c '^  ```$' "${_trace}")" -eq 2
+  grep -q '^  </details>$' "${_trace}" || {
+    echo "missing </details>"; cat "${_trace}"; false
+  }
+
+  rm -rf "${_tmp}"
+}
+
+# ---------------------------------------------------------------------------
+# args.sh without trace.sh
+# ---------------------------------------------------------------------------
+
+@test "args.sh: :args without trace.sh does not stop a set -e script" {
+  # A script can source args.sh without trace.sh (.bin/argsh does). Under
+  # set -e, an :args that returns non-zero ends such a script. The script
+  # also calls :usage, but this test does not guard it: the hook line is not
+  # the last command of :usage, so a missing hook there cannot end a script.
+  local _tmp _script
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/cli.sh"
+  cat >"${_script}" <<'EOF'
+source "${1}/args.sh"
+shift
+if declare -F __argsh_trace_args >/dev/null; then
+  echo "trace.sh is loaded"
+  exit 1
+fi
+main::run() {
+  local name=""
+  local -a args=(
+    'name|n' "A name"
+  )
+  :args "Run" "${@}"
+  echo "name=${name}"
+}
+main() {
+  local -a usage=(
+    'run' "Run a command"
+  )
+  :usage "Test CLI" "${@}"
+  "${usage[@]}"
+}
+main "${@}"
+echo "end of script"
+EOF
+
+  # Valid input: exit 0, and the script runs to its end.
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --name Alice \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stderr
+  contains "name=Alice" stdout
+  contains "end of script" stdout
+
+  # An unknown flag: :args stops the script with the usage error status 2.
+  status=0
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --bogus \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "unknown flag: --bogus" stderr
+
+  # A flag without its value: :args stops the script with status 2.
+  status=0
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --name \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "missing value for flag: name" stderr
+  if grep -q 'end of script' "${stdout}"; then
+    echo "the script ran to its end"; cat "${stdout}"; false
+  fi
+
+  # An unknown command: :usage stops the script with status 2.
+  status=0
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" bogus \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "Invalid command: bogus" stderr
+
+  rm -rf "${_tmp}"
+}
+
+@test "args.sh: :usage with a flag and no command prints the help under set -u" {
+  # The command table is not empty, and the only argument is a valid flag.
+  # :usage finds no command and prints the help. It must not read an unset
+  # command variable.
+  local _tmp _script
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/cli.sh"
+  cat >"${_script}" <<'EOF'
+source "${1}/args.sh"
+shift
+main::run() { echo "run"; }
+main() {
+  local verbose=0
+  local -a usage=(
+    'run' "Run a command"
+  )
+  local -a args=(
+    'verbose|v:+' "Verbose output"
+  )
+  :usage "Test CLI" "${@}"
+  echo "verbose=${verbose}"
+  "${usage[@]}"
+}
+main "${@}"
+EOF
+
+  # :usage sets the flag, in the long and the short form. The help exits
+  # with status 0.
+  local _flag
+  for _flag in --verbose -v; do
+    status=0
+    env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+      bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" "${_flag}" \
+      >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    is_empty stderr
+    grep -qxF "verbose=1" "${stdout}" || {
+      echo "${_flag}: verbose is not 1"; cat "${stdout}"; false
+    }
+    contains "Available Commands:" stdout
+  done
+
+  rm -rf "${_tmp}"
+}
+
+# ---------------------------------------------------------------------------
+# argsh.min.sh — the minified CLI
+# ---------------------------------------------------------------------------
+
+@test "argsh.min.sh: -h prints the help" {
+  # The CI image runs the committed argsh.min.sh as its CLI. If the file
+  # ends before its command dispatch, each CI step exits 0 and does nothing.
+  ARGSH_NO_AUTO_DOWNLOAD=1 bash "${BATS_TEST_DIRNAME}/../argsh.min.sh" -h \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  contains "Usage:" stdout
+  contains "Minify Bash files" stdout
 }
