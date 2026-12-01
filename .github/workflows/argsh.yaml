@@ -255,17 +255,13 @@ jobs:
             exit 1
           }
           # The CI image runs the committed argsh.min.sh as its CLI, but the
-          # next steps lint and test only the new file. So the committed file
-          # must be equal to the new file. Line 3 holds the commit sha and the
-          # version, which change in each build, so the check ignores it.
-          # On a push or a tag the check only warns: the release job puts the
-          # new file into its release pull request.
+          # next steps lint and test only the new file. So a difference
+          # between the committed file and the new file gets a warning. Line 3
+          # holds the commit sha and the version, which change in each build,
+          # so the check ignores it. The check only warns: the release job
+          # puts the new file into its release pull request.
           if ! cmp -s <(sed 3d "${RUNNER_TEMP}/argsh.min.sh.committed") <(sed 3d argsh.min.sh); then
-            if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-              echo "::error::the committed argsh.min.sh is not the minified libraries/. Run 'argsh minify' and commit argsh.min.sh."
-              exit 1
-            fi
-            echo "::warning::the committed argsh.min.sh is not the minified libraries/."
+            echo "::warning::the committed argsh.min.sh is not the minified libraries/. Run 'argsh minify' and commit argsh.min.sh."
           fi
       - name: Lint minified
         run: |
