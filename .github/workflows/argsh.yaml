@@ -17,6 +17,7 @@ on:
       - 'shdoc/**'
       - 'crates/**'
       - 'Dockerfile'
+      - '.dockerignore'
       - '.envrc'
       - 'argsh.min.sh'
       - 'argsh.min.tmpl'
@@ -237,6 +238,9 @@ jobs:
         run: docker load < /tmp/ci-image.tar.gz
       - name: Minify
         run: |
+          # Keep the committed argsh.min.sh. The check at the end of this
+          # step compares it with the file that this run builds.
+          cp argsh.min.sh "${RUNNER_TEMP}/argsh.min.sh.committed"
           docker run --rm \
             -v "${{ github.workspace }}:/workspace" -w /workspace \
             -e GIT_COMMIT_SHA=${{ github.sha }} \
@@ -250,6 +254,19 @@ jobs:
             echo "::error::argsh.min.sh was not rebuilt by this run"
             exit 1
           }
+          # The CI image runs the committed argsh.min.sh as its CLI, but the
+          # next steps lint and test only the new file. So the committed file
+          # must be equal to the new file. Line 3 holds the commit sha and the
+          # version, which change in each build, so the check ignores it.
+          # On a push or a tag the check only warns: the release job puts the
+          # new file into its release pull request.
+          if ! cmp -s <(sed 3d "${RUNNER_TEMP}/argsh.min.sh.committed") <(sed 3d argsh.min.sh); then
+            if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+              echo "::error::the committed argsh.min.sh is not the minified libraries/. Run 'argsh minify' and commit argsh.min.sh."
+              exit 1
+            fi
+            echo "::warning::the committed argsh.min.sh is not the minified libraries/."
+          fi
       - name: Lint minified
         run: |
           docker run --rm \

@@ -18,14 +18,25 @@ set -euo pipefail
 # joins this file with the other libraries into one script, and a
 # top-level return there ends the script before its command dispatch.
 if [[ -z "${ARGSH_TRACE:-}" ]]; then
-  # A source after __argsh_trace_init stops the trace: remove the DEBUG and
-  # EXIT traps that __argsh_trace_init set, or they continue to write to the
-  # old trace file. Remove only our traps, not traps that the script set.
-  # The trace functions exist only if an earlier source had ARGSH_TRACE set,
-  # so a normal source with tracing off does not start a subshell here.
+  # A source after __argsh_trace_init stops the trace. The trace functions
+  # exist only if an earlier source had ARGSH_TRACE set, so a normal source
+  # with tracing off does not start a subshell here.
   if declare -F __argsh_trace_debug_hook >/dev/null; then
-    [[ "$(trap -p DEBUG)" != *__argsh_trace_debug_hook* ]] || trap - DEBUG
-    [[ "$(trap -p EXIT)" != *__argsh_trace_exit_hook* ]] || trap - EXIT
+    # Remove a DEBUG or EXIT trap only if it is exactly the trap that
+    # __argsh_trace_init set. A trap that the script set or changed stays,
+    # also if it calls a trace hook.
+    if [[ "$(trap -p DEBUG)" == "trap -- '__argsh_trace_debug_hook' DEBUG" ]]; then
+      trap - DEBUG
+      # Turn functrace off again if __argsh_trace_init turned it on.
+      (( ! ${__ARGSH_TRACE_FUNCTRACE:-0} )) || set +o functrace
+    fi
+    __ARGSH_TRACE_FUNCTRACE=0
+    [[ "$(trap -p EXIT)" != "trap -- '__argsh_trace_exit_hook \$?' EXIT" ]] || trap - EXIT
+    # A trap that stays can still call a hook. The hooks become no-ops, so
+    # nothing writes to the old trace file. Without functrace, a sourced
+    # file cannot see or remove the DEBUG trap, so this also covers it.
+    __argsh_trace_debug_hook() { :; }
+    __argsh_trace_exit_hook() { :; }
   fi
   # No-op stubs — zero overhead when tracing is disabled.
   __argsh_trace_init()  { :; }
@@ -43,6 +54,10 @@ else
   declare -gi __ARGSH_TRACE_DEPTH=0
   # obfus ignore variable
   declare -ga __ARGSH_TRACE_STACK=()
+  # 1 if __argsh_trace_init turned functrace on. Keep the value of an
+  # earlier source.
+  # obfus ignore variable
+  declare -gi __ARGSH_TRACE_FUNCTRACE="${__ARGSH_TRACE_FUNCTRACE:-0}"
 
   # ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -58,9 +73,10 @@ else
     fi
   }
 
-  # Write a line to the trace file.
+  # Write a line to the trace file. A write that fails does not stop the
+  # script. 2>/dev/null comes first, so a failed open prints no message.
   __argsh_trace_write() {
-    echo "${*}" >> "${__ARGSH_TRACE_FILE}"
+    echo "${*}" 2>/dev/null >> "${__ARGSH_TRACE_FILE}" || :
   }
 
   # ── Initialization ──────────────────────────────────────────────────────
@@ -74,7 +90,8 @@ else
     __ARGSH_TRACE_DEPTH=0
     __ARGSH_TRACE_STACK=()
 
-    # Truncate and write header
+    # Truncate and write header. If the file cannot be written, bash prints
+    # the error once, the trace stays off and the script continues.
     {
       echo "# Process Trace"
       echo ""
@@ -85,9 +102,11 @@ else
       echo ""
       echo "## Execution"
       echo ""
-    } > "${__ARGSH_TRACE_FILE}"
+    } > "${__ARGSH_TRACE_FILE}" || return 0
 
-    # Enable functrace so DEBUG trap fires inside functions too
+    # Enable functrace so DEBUG trap fires inside functions too. Remember
+    # if it was off, so that a source with ARGSH_TRACE unset turns it off.
+    [[ -o functrace ]] || __ARGSH_TRACE_FUNCTRACE=1
     set -o functrace
 
     # Set up the DEBUG trap for function entry/exit tracking.
@@ -212,6 +231,7 @@ else
     _now="$(__argsh_trace_ms)"
     local _elapsed=$(( _now - __ARGSH_TRACE_START ))
 
+    # A failed write must not change the exit status of the script.
     {
       echo ""
       echo "## Summary"
@@ -219,6 +239,6 @@ else
       echo "- **Steps**: ${__ARGSH_TRACE_STEP}"
       echo "- **Duration**: ${_elapsed}ms"
       echo "- **Exit code**: ${_exit_code}"
-    } >> "${__ARGSH_TRACE_FILE}"
+    } 2>/dev/null >> "${__ARGSH_TRACE_FILE}" || :
   }
 fi

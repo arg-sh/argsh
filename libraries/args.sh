@@ -239,7 +239,9 @@ if ! (( ARGSH_BUILTIN )); then
 
   local -A match=()
   local -a cli=("${@}")
-  local cmd field=""
+  # cmd starts empty: with flags only and no command, the lookup below
+  # reads it, and set -u stops the script on an unset variable.
+  local cmd="" field=""
   
   while (( ${#cli[@]} )); do
     # command
