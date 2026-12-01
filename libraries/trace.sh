@@ -18,6 +18,15 @@ set -euo pipefail
 # joins this file with the other libraries into one script, and a
 # top-level return there ends the script before its command dispatch.
 if [[ -z "${ARGSH_TRACE:-}" ]]; then
+  # A source after __argsh_trace_init stops the trace: remove the DEBUG and
+  # EXIT traps that __argsh_trace_init set, or they continue to write to the
+  # old trace file. Remove only our traps, not traps that the script set.
+  # The trace functions exist only if an earlier source had ARGSH_TRACE set,
+  # so a normal source with tracing off does not start a subshell here.
+  if declare -F __argsh_trace_debug_hook >/dev/null; then
+    [[ "$(trap -p DEBUG)" != *__argsh_trace_debug_hook* ]] || trap - DEBUG
+    [[ "$(trap -p EXIT)" != *__argsh_trace_exit_hook* ]] || trap - EXIT
+  fi
   # No-op stubs — zero overhead when tracing is disabled.
   __argsh_trace_init()  { :; }
   __argsh_trace_args()  { :; }

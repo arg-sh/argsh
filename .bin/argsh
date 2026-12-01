@@ -205,7 +205,8 @@ _coverage_gate() {
     echo "Coverage check failed: '${pct}' is not a percent (MIN_COVERAGE=${MIN_COVERAGE}%)"
     return 1
   } >&2
-  awk -v pct="${pct}" -v min="${MIN_COVERAGE}" 'BEGIN { exit !(pct + 0 >= min + 0) }' || {
+  # LC_ALL=C: a locale with a decimal comma must not change how awk reads "76.48".
+  LC_ALL=C awk -v pct="${pct}" -v min="${MIN_COVERAGE}" 'BEGIN { exit !(pct + 0 >= min + 0) }' || {
     echo "Coverage check failed: ${pct}% is below MIN_COVERAGE=${MIN_COVERAGE}%"
     return 1
   } >&2
@@ -220,6 +221,9 @@ _coverage_gate() {
 # symbols with a shim instead. The sources are mounted at the same absolute
 # path, so llvm-cov finds them on the host.
 # See: https://github.com/rust-lang/rust/issues/38238
+# The chown of target/ runs also when cargo fails, so that a failed build does
+# not leave files owned by root on the host. The exit status is the status of
+# cargo, or 1 when only the chown fails.
 # $1: the env assignments for cargo (RUSTFLAGS and the profile overrides).
 _builtin_build_bookworm() {
   local cargo_env="${1}"
@@ -229,10 +233,12 @@ _builtin_build_bookworm() {
     -w "${PATH_BASE}/builtin" \
     rust:1-slim-bookworm \
     bash -c "apt-get update -qq && apt-get install -y -qq lld >/dev/null 2>&1 && \
-      ln -sf /usr/bin/ld.lld \"\$(rustc --print sysroot)/lib/rustlib/\$(rustc -vV | awk '/host/{print \$2}')/bin/gcc-ld/ld.lld\" && \
+      ln -sf /usr/bin/ld.lld \"\$(rustc --print sysroot)/lib/rustlib/\$(rustc -vV | awk '/host/{print \$2}')/bin/gcc-ld/ld.lld\" || exit; \
+      rc=0; \
       ${cargo_env} \
-      cargo build --release && \
-      chown -R ${_uid} target/"
+      cargo build --release || rc=\$?; \
+      chown -R ${_uid} target/ || (( rc )) || rc=1; \
+      exit \$rc"
 }
 
 lint::builtin() {

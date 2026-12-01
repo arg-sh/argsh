@@ -18,6 +18,9 @@ on:
       - 'crates/**'
       - 'Dockerfile'
       - '.envrc'
+      - 'argsh.min.sh'
+      - 'argsh.min.tmpl'
+      - '.github/workflows/argsh.yaml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -437,9 +440,16 @@ jobs:
         run: docker load < /tmp/ci-image.tar.gz
       - name: Smoke test
         run: |
+          # bats prints the TAP plan `1..N` first. The step fails when bats
+          # did not run (no plan) or ran no test (`1..0`).
+          set -o pipefail
           docker run --rm \
             -v "${{ github.workspace }}:/workspace" -w /workspace \
-            ${{ env.CI_IMAGE }} test libraries/ .docker/test/
+            ${{ env.CI_IMAGE }} test libraries/ .docker/test/ | tee "${RUNNER_TEMP}/bats-docker-smoke.tap"
+          grep -Eq '^1\.\.[1-9][0-9]*$' "${RUNNER_TEMP}/bats-docker-smoke.tap" || {
+            echo "::error::bats ran no test"
+            exit 1
+          }
       # Multi-platform build + push with the final argsh.min.sh embedded.
       # Rust stages are cache hits from the build job.
       - name: Build and push Docker image (Debian)

@@ -1854,6 +1854,44 @@ YAML
   rm -rf "${_tmp}"
 }
 
+@test "ARGSH_TRACE: a source with ARGSH_TRACE unset after the init stops the trace" {
+  local _tmp _trace
+  _tmp="$(mktemp -d)"
+  _trace="${_tmp}/trace.md"
+
+  # The second source removes the DEBUG and EXIT traps of __argsh_trace_init.
+  # A later function call and the end of the shell add no lines to the trace.
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    __argsh_trace_init "Alice"
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    wc -l <"${_trace}" >"${_tmp}/lines"
+    traced() { :; }
+    traced
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  assert "$(wc -l <"${_trace}")" -eq "$(cat "${_tmp}/lines")"
+  if grep -q '## Summary' "${_trace}"; then
+    echo "the EXIT trap of the trace is still set"; cat "${_trace}"; false
+  fi
+
+  # A trap that the script set is not removed.
+  status=0
+  (
+    export ARGSH_TRACE="${_trace}"
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+    trap 'echo "own exit trap"' EXIT
+    unset ARGSH_TRACE
+    source "${BATS_TEST_DIRNAME}/trace.sh"
+  ) >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  contains "own exit trap" stdout
+
+  rm -rf "${_tmp}"
+}
+
 @test "ARGSH_TRACE: the :args trace without an args array closes its block" {
   local _tmp _trace
   _tmp="$(mktemp -d)"
@@ -1871,6 +1909,70 @@ YAML
   grep -q '^  </details>$' "${_trace}" || {
     echo "missing </details>"; cat "${_trace}"; false
   }
+
+  rm -rf "${_tmp}"
+}
+
+# ---------------------------------------------------------------------------
+# args.sh without trace.sh
+# ---------------------------------------------------------------------------
+
+@test "args.sh: :usage and :args without trace.sh do not stop a set -e script" {
+  # A script can source args.sh without trace.sh (.bin/argsh does). Under
+  # set -e, a :usage or :args that returns non-zero ends such a script.
+  local _tmp _script
+  _tmp="$(mktemp -d)"
+  _script="${_tmp}/cli.sh"
+  cat >"${_script}" <<'EOF'
+source "${1}/args.sh"
+shift
+if declare -F __argsh_trace_args >/dev/null; then
+  echo "trace.sh is loaded"
+  exit 1
+fi
+main::run() {
+  local name=""
+  local -a args=(
+    'name|n' "A name"
+  )
+  :args "Run" "${@}"
+  echo "name=${name}"
+}
+main() {
+  local -a usage=(
+    'run' "Run a command"
+  )
+  :usage "Test CLI" "${@}"
+  "${usage[@]}"
+}
+main "${@}"
+echo "end of script"
+EOF
+
+  # Valid input: exit 0, and the script runs to its end.
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --name Alice \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 0
+  is_empty stderr
+  contains "name=Alice" stdout
+  contains "end of script" stdout
+
+  # An unknown flag: :args stops the script with the usage error status 2.
+  status=0
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" run --bogus \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "unknown flag: --bogus" stderr
+
+  # An unknown command: :usage stops the script with status 2.
+  status=0
+  env -u ARGSH_TRACE ARGSH_BUILTIN=0 \
+    bash -euo pipefail "${_script}" "${BATS_TEST_DIRNAME}" bogus \
+    >"${stdout}" 2>"${stderr}" || status=$?
+  assert "${status}" -eq 2
+  contains "Invalid command: bogus" stderr
 
   rm -rf "${_tmp}"
 }
