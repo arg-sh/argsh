@@ -35,7 +35,12 @@ setup_file() {
 @test "ARGSH_TRACE: with BATS_LOAD, the tests source the bundle" {
   # The bundle defines argsh::main, and trace.sh alone does not. With
   # BATS_LOAD, a test that sources "${TRACE_LIB}/trace.sh" must get the
-  # bundle, in pure bash.
+  # bundle, in pure bash. A bundle with argsh::main but without a working
+  # trace passes that check, so a function that runs after the start of
+  # a trace must also write its enter line to the trace file.
+  local _tmp _trace
+  _tmp="$(mktemp -d)"
+  _trace="${_tmp}/trace.md"
   (
     unset ARGSH_TRACE
     source "${TRACE_LIB}/trace.sh"
@@ -44,6 +49,11 @@ setup_file() {
     else
       echo "library"
     fi
+    export ARGSH_TRACE="${_trace}"
+    source "${TRACE_LIB}/trace.sh"
+    __argsh_trace_init
+    _sentinel_fn() { :; }
+    _sentinel_fn
   ) >"${stdout}" 2>"${stderr}" || status=$?
   assert "${status}" -eq 0
   if [[ -n "${BATS_LOAD:-}" ]]; then
@@ -51,6 +61,10 @@ setup_file() {
   else
     grep -qxF "library" "${stdout}"
   fi
+  grep -qF '`_sentinel_fn` enter' "${_trace}" || {
+    echo "the trace has no enter line of _sentinel_fn"; cat "${_trace}"; false
+  }
+  rm -rf "${_tmp}"
 }
 
 # ---------------------------------------------------------------------------
@@ -197,13 +211,18 @@ setup_file() {
 
 @test "ARGSH_TRACE: unset does not end a script that contains trace.sh" {
   # argsh.min.sh joins trace.sh with the other libraries into one script.
-  # A top-level return or exit in trace.sh ends that script early.
+  # A top-level return or exit in trace.sh ends that script early. With
+  # BATS_LOAD, the joined part is a source of the bundle, and an early
+  # return of the bundle still reaches the next line. So the script also
+  # checks for the stub that trace.sh defines last (trace.sh is the end of
+  # the bundle): only a full read defines it.
   local _tmp _script
   _tmp="$(mktemp -d)"
   _script="${_tmp}/joined.sh"
   {
     cat "${TRACE_LIB}/trace.sh"
     echo 'echo "after trace.sh"'
+    echo 'if declare -F __argsh_trace_usage >/dev/null; then echo "trace.sh ran to its end"; fi'
   } >"${_script}"
 
   # Run as a script, as `bash argsh.min.sh` does.
@@ -213,6 +232,7 @@ setup_file() {
   ) >"${stdout}" 2>"${stderr}" || status=$?
   assert "${status}" -eq 0
   contains "after trace.sh" stdout
+  contains "trace.sh ran to its end" stdout
 
   # Sourced, as BATS_LOAD=argsh.min.sh does.
   status=0
@@ -223,6 +243,7 @@ setup_file() {
   ) >"${stdout}" 2>"${stderr}" || status=$?
   assert "${status}" -eq 0
   contains "after trace.sh" stdout
+  contains "trace.sh ran to its end" stdout
 
   rm -rf "${_tmp}"
 }
@@ -437,10 +458,15 @@ EOF
   # keeps its DEBUG trap. With "resource", the script sources trace.sh again
   # with ARGSH_TRACE still set before the stop: that source keeps both
   # wrappers, so the stop keeps both traps of the init.
+  # In each mode the init sets the EXIT trap of the trace, and functrace is
+  # on before the stop. After the stop, functrace is off only in mode
+  # exit-only: there the stop removes the DEBUG trap of the init. In each
+  # other mode the stop keeps the DEBUG trap, and functrace stays on.
   cat >"${_script}" <<'EOF'
 export ARGSH_TRACE="${2}"
 source "${1}/trace.sh"
 __argsh_trace_init "Alice"
+trap -p EXIT >"${2}.exit-start"
 if [[ "${3:-}" != "debug-only" ]]; then
   eval "saved_exit_hook() $(declare -f __argsh_trace_exit_hook | tail -n +2)"
   __argsh_trace_exit_hook() { echo "cleanup ran"; saved_exit_hook "$@"; }
@@ -451,8 +477,10 @@ if [[ "${3:-}" != "exit-only" ]]; then
 fi
 [[ "${3:-}" != "own" ]] || trap '__argsh_trace_exit_hook "$?"' EXIT
 [[ "${3:-}" != "resource" ]] || source "${1}/trace.sh"
+if [[ $- == *T* ]]; then echo "functrace before the stop: on"; else echo "functrace before the stop: off"; fi
 unset ARGSH_TRACE
 source "${1}/trace.sh"
+if [[ $- == *T* ]]; then echo "functrace after the stop: on"; else echo "functrace after the stop: off"; fi
 trap -p DEBUG >"${2}.debug"
 trap -p EXIT >"${2}.exit"
 wc -l <"${2}" >"${2}.lines"
@@ -468,6 +496,21 @@ EOF
       >"${stdout}" 2>"${stderr}" || status=$?
     assert "${status}" -eq 0
     is_empty stderr
+    grep -qxF "trap -- '__argsh_trace_exit_hook \$?' EXIT" "${_t}.exit-start" || {
+      echo "mode '${_own}': the init did not set its EXIT trap:"; cat "${_t}.exit-start"; false
+    }
+    grep -qxF "functrace before the stop: on" "${stdout}" || {
+      echo "mode '${_own}': functrace is off before the stop"; false
+    }
+    if [[ "${_own}" == "exit-only" ]]; then
+      grep -qxF "functrace after the stop: off" "${stdout}" || {
+        echo "mode '${_own}': the stop removed the DEBUG trap, and functrace is still on"; false
+      }
+    else
+      grep -qxF "functrace after the stop: on" "${stdout}" || {
+        echo "mode '${_own}': the stop kept the DEBUG trap, and functrace is off"; false
+      }
+    fi
     if [[ "${_own}" == "debug-only" ]]; then
       [[ ! -s "${_t}.exit" ]] || {
         echo "mode '${_own}': the EXIT trap of the init is still set:"; cat "${_t}.exit"; false
@@ -508,7 +551,10 @@ EOF
   # it. With "wrapped", it is the trap of the init, and the script wraps the
   # EXIT hook with a cleanup: the stop keeps that trap, because the hook
   # differs. A source with ARGSH_TRACE unset turns the trace off, so the
-  # EXIT hook writes nothing.
+  # EXIT hook writes nothing. Mode "wrapped-live" is mode "wrapped" without
+  # the stop: there the EXIT hook of the trace, in the wrapper, writes the
+  # summary. So the missing summary of the other modes comes from the stop,
+  # not from a hook that writes nothing.
   cat >"${_script}" <<'EOF'
 export ARGSH_TRACE="${2}"
 source "${1}/trace.sh"
@@ -516,16 +562,18 @@ __argsh_trace_init "Alice"
 trap ': own debug trap' DEBUG
 unset -f __argsh_trace_debug_hook
 [[ "${3:-}" != "chained" ]] || trap 'echo "cleanup ran"; __argsh_trace_exit_hook $?' EXIT
-if [[ "${3:-}" == "wrapped" ]]; then
+if [[ "${3:-}" == wrapped* ]]; then
   eval "saved_exit_hook() $(declare -f __argsh_trace_exit_hook | tail -n +2)"
   __argsh_trace_exit_hook() { echo "cleanup ran"; saved_exit_hook "$@"; }
 fi
-unset ARGSH_TRACE
-source "${1}/trace.sh"
+if [[ "${3:-}" != "wrapped-live" ]]; then
+  unset ARGSH_TRACE
+  source "${1}/trace.sh"
+fi
 trap -p DEBUG
 trap -p EXIT >"${2}.exit"
 EOF
-  for _mode in "" "chained" "wrapped"; do
+  for _mode in "" "chained" "wrapped" "wrapped-live"; do
     _t="${_tmp}/trace${_mode}.md"
     status=0
     env -u ARGSH_TRACE bash -euo pipefail "${_script}" "${TRACE_LIB}" "${_t}" "${_mode}" \
@@ -536,7 +584,7 @@ EOF
     if [[ "${_mode}" == "chained" ]]; then
       grep -qxF "trap -- 'echo \"cleanup ran\"; __argsh_trace_exit_hook \$?' EXIT" "${_t}.exit"
       grep -qxF "cleanup ran" "${stdout}"
-    elif [[ "${_mode}" == "wrapped" ]]; then
+    elif [[ "${_mode}" == wrapped* ]]; then
       grep -qxF "trap -- '__argsh_trace_exit_hook \$?' EXIT" "${_t}.exit"
       grep -qxF "cleanup ran" "${stdout}"
     else
@@ -544,7 +592,11 @@ EOF
         echo "the EXIT trap of the init is still set:"; cat "${_t}.exit"; false
       }
     fi
-    if grep -q '## Summary' "${_t}"; then
+    if [[ "${_mode}" == "wrapped-live" ]]; then
+      if ! grep -qxF '## Summary' "${_t}" || ! grep -qxF -- '- **Exit code**: 0' "${_t}"; then
+        echo "mode '${_mode}': the EXIT hook wrote no summary"; cat "${_t}"; false
+      fi
+    elif grep -q '## Summary' "${_t}"; then
       echo "mode '${_mode}': the EXIT hook still writes to the trace"; cat "${_t}"; false
     fi
   done
@@ -744,12 +796,14 @@ main() {
   :usage "Test CLI" "${@}"
   echo "verbose=${verbose} quiet=${quiet}"
   "${usage[@]}"
+  echo "after the help"
 }
 main "${@}"
 EOF
 
   # :usage sets the flag, in the long and the short form, and each flag of
-  # a cluster of short flags. The help exits with status 0.
+  # a cluster of short flags. The help exits with status 0 and ends the
+  # run: the line after it does not print.
   local _case _flag _want
   for _case in "--verbose:verbose=1 quiet=0" "-v:verbose=1 quiet=0" "-vq:verbose=1 quiet=1"; do
     _flag="${_case%%:*}"
@@ -764,6 +818,9 @@ EOF
       echo "${_flag}: want '${_want}'"; cat "${stdout}"; false
     }
     contains "Available Commands:" stdout
+    if grep -qxF "after the help" "${stdout}"; then
+      echo "${_flag}: the run went on after the help"; cat "${stdout}"; false
+    fi
   done
 
   rm -rf "${_tmp}"

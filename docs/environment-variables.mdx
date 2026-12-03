@@ -87,7 +87,9 @@ A script can stop a trace that it started: unset `ARGSH_TRACE`, then source `tra
 
 The check compares text. If the script sets the same trap action again and the hook is unchanged, the stop removes that trap too.
 
-The trace turns on `functrace` (`set -o functrace`) when it is off, so that the `DEBUG` trap also runs inside functions. The stop turns it off again. The shell cannot tell a later `set -o functrace` of the script from the one of the trace. So a script that needs `functrace` after a stop sets it again after the stop.
+The trace turns on `functrace` (`set -o functrace`) when it is off, so that the `DEBUG` trap also runs inside functions. The stop turns `functrace` off only when both are true: the trace turned it on, and the stop removes the `DEBUG` trap (the trap action and `__argsh_trace_debug_hook` are still those of the trace). If the script wrapped the hook or changed the `DEBUG` trap action, `functrace` stays on after the stop. The trace then also forgets that it turned `functrace` on, so a later start and stop leave it on, also after the script restores the hook.
+
+The shell cannot tell a `set -T` (`set -o functrace`) of the script after the start from the one of the trace. So when the stop turns `functrace` off, a `set -T` that the script ran after the start is lost too. A script that needs `functrace` after the stop runs `set -T` again after the stop.
 
 ### PATH_BASE
 

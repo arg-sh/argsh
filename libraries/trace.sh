@@ -36,11 +36,14 @@ if [[ -z "${ARGSH_TRACE:-}" ]]; then
     [[ "$(trap -p DEBUG)" == "trap -- '__argsh_trace_debug_hook' DEBUG" ]] &&
     [[ "$(declare -f __argsh_trace_debug_hook)" == "${__ARGSH_TRACE_HOOK_DEBUG:-}" ]]; then
     trap - DEBUG
-    # If __argsh_trace_init turned functrace on, the stop turns it off.
-    # The shell cannot tell a later `set -o functrace` of the script from
-    # the one of the init, so the stop also turns off functrace that the
-    # script asked for after the init. A script that needs functrace after
-    # a stop sets it again after the stop.
+    # The stop turns functrace off only when __argsh_trace_init turned it
+    # on and the DEBUG trap and its hook are still those of this file (the
+    # check above). With a wrapped hook or another DEBUG action, functrace
+    # stays on, and the line after this block forgets that the init turned
+    # it on. The shell cannot tell a set -T (set -o functrace) of the
+    # script after the start from the one of the init, so the stop also
+    # turns off a set -T that the script ran after the start. A script
+    # that needs functrace after the stop runs set -T again after it.
     (( ! ${__ARGSH_TRACE_FUNCTRACE:-0} )) || set +o functrace
   fi
   __ARGSH_TRACE_FUNCTRACE=0
