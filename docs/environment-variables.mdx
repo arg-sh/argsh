@@ -81,6 +81,14 @@ The resulting markdown file contains:
 
 This is useful for debugging complex multi-subcommand scripts, understanding the call flow, and diagnosing argument parsing issues.
 
+#### Stop a trace
+
+A script can stop a trace that it started: unset `ARGSH_TRACE`, then source `trace.sh` again (or `argsh.min.sh`, which holds `trace.sh`). The stop turns the trace off and removes the `DEBUG` and `EXIT` traps that the trace set. It removes a trap only while the trap action is the action of the trace and its hook (`__argsh_trace_debug_hook` or `__argsh_trace_exit_hook`) is unchanged. So the stop keeps a trap whose action or hook the script changed, for example a wrapper around a hook that runs a cleanup. A source of `trace.sh` with `ARGSH_TRACE` still set also keeps such a wrapper.
+
+The check compares text. If the script sets the same trap action again and the hook is unchanged, the stop removes that trap too.
+
+The trace turns on `functrace` (`set -o functrace`) when it is off, so that the `DEBUG` trap also runs inside functions. The stop turns it off again. The shell cannot tell a later `set -o functrace` of the script from the one of the trace. So a script that needs `functrace` after a stop sets it again after the stop.
+
 ### PATH_BASE
 
 Project root directory. Used by `import @...` to resolve project-relative imports. Typically set in `.envrc`.

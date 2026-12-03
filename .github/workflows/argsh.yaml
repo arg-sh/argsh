@@ -236,6 +236,27 @@ jobs:
           path: /tmp
       - name: Import CI image
         run: docker load < /tmp/ci-image.tar.gz
+      - name: Test committed
+        run: |
+          # The docs site serves the committed argsh.min.sh at min.arg.sh,
+          # and the CI image runs it as its CLI. The Minify step replaces
+          # the file in the workspace, and the steps after it test only the
+          # new file. So the parser and trace tests run here first, against
+          # the committed file. ARGSH_BUILTIN=0 keeps the :args and :usage
+          # of the file itself, not the builtins of the image. A change to
+          # the parser or to trace.sh thus commits a new argsh.min.sh too.
+          # bats prints the TAP plan `1..N` first. The step fails when bats
+          # did not run (no plan) or ran no test (`1..0`).
+          set -o pipefail
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace" -w /workspace \
+            -e BATS_LOAD=argsh.min.sh \
+            -e ARGSH_BUILTIN=0 \
+            ${{ env.CI_IMAGE }} test libraries/args.bats libraries/trace.bats | tee "${RUNNER_TEMP}/bats-committed.tap"
+          grep -Eq '^1\.\.[1-9][0-9]*$' "${RUNNER_TEMP}/bats-committed.tap" || {
+            echo "::error::bats ran no test"
+            exit 1
+          }
       - name: Minify
         run: |
           # Keep the committed argsh.min.sh. The check at the end of this

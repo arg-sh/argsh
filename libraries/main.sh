@@ -526,7 +526,11 @@ argsh::lib::_lock_get() {
 }
 
 # @description Global libs directory (XDG-compliant user-wide install).
-declare -gr __ARGSH_GLOBAL_LIBS="${XDG_DATA_HOME:-${HOME}/.local/share}/argsh/libs"
+# The first source sets it, also over a value from the environment. A
+# second source keeps that value: argsh.min.sh holds this file, and a
+# second source of it (for example the source that stops a trace) must not
+# fail on the readonly variable.
+declare -gr __ARGSH_GLOBAL_LIBS="${XDG_DATA_HOME:-${HOME}/.local/share}/argsh/libs" 2>/dev/null || :
 
 # @description Resolve the libs directory for the current project.
 # Reads from .argsh.yaml defaults.path_libs, falls back to .argsh/libs/.
