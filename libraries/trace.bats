@@ -261,7 +261,10 @@ setup_file() {
     grep -qE '^argsh [^ ]+ [(][^ ]+[)]$' "${stdout}" || {
       echo "the bundle as a script gave no version line"; cat "${stdout}" "${stderr}"; false
     }
-    printf '%s\n' 'echo "dispatched: $*"' >"${_tmp}/hello.sh"
+    # The bundle sources the script file, so the script has the argsh
+    # functions: string::trim gives the line. A script run in a new
+    # bash has no string::trim.
+    printf '%s\n' 'echo "dispatched: $(string::trim "  $*  ")"' >"${_tmp}/hello.sh"
     status=0
     env -u ARGSH_TRACE ARGSH_NO_AUTO_DOWNLOAD=1 ARGSH_BUILTIN=0 \
       bash "$(realpath "${BATS_LOAD}")" --no-builtin "${_tmp}/hello.sh" one two >"${stdout}" 2>"${stderr}" || status=$?
