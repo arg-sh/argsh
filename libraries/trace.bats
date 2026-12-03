@@ -62,6 +62,8 @@ setup_file() {
   else
     grep -qxF "library" "${stdout}"
   fi
+  # The backticks are part of the trace line, not a command substitution.
+  # shellcheck disable=SC2016
   grep -qF '`_sentinel_fn` enter' "${_trace}" || {
     echo "the trace has no enter line of _sentinel_fn"; cat "${_trace}"; false
   }
@@ -264,6 +266,8 @@ setup_file() {
     # The bundle sources the script file, so the script has the argsh
     # functions: string::trim gives the line. A script run in a new
     # bash has no string::trim.
+    # The script text expands when the script runs, not here.
+    # shellcheck disable=SC2016
     printf '%s\n' 'echo "dispatched: $(string::trim "  $*  ")"' >"${_tmp}/hello.sh"
     status=0
     env -u ARGSH_TRACE ARGSH_NO_AUTO_DOWNLOAD=1 ARGSH_BUILTIN=0 \
