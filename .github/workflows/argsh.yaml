@@ -249,19 +249,30 @@ jobs:
           # each test: `ok N <name>`, `not ok N <name>`, and a skip as
           # `ok N <name> # skip` or `ok N <name> # skip <reason>`. The
           # step fails when bats did not run (no plan) or ran no test
-          # (`1..0`). check_tap then reads the whole output. It fails the
-          # step when the output does not have exactly one plan line `1..N`
-          # (the first or the last line), when the result lines are not
-          # numbered 1 to N in order, when a line that starts with `ok` or
-          # `not ok` is not a result line, or when a test failed. It finds
-          # the file of each result line by its test name (the @test lines
-          # of the files; each name is unique, and a name that holds
-          # ` # skip` is still a name). It fails the step when a result line
-          # names no test of the files, when a test of a file has no result
-          # line or more than one, or when fewer tests of a file than its
-          # floor pass without a skip. The floors are the counts of this
-          # mode (the builtin tests of args.bats skip). Lower a floor only
-          # in the change that removes or skips those tests.
+          # (`1..0`). check_tap then reads the whole output:
+          # - The names: the @test lines of the files, as written. A name
+          #   with $, a backtick or a backslash is not supported (bats
+          #   expands it, so its TAP name differs) and fails the step. Each
+          #   name must be unique over the files. A name that holds
+          #   ` # skip` or ` # todo` (any case) fails the step, and so does a
+          #   name that, with ` # ` after it, is the start of another name:
+          #   a result line of such names can be read in two ways. These
+          #   checks come before the TAP is read.
+          # - The plan: exactly one line `1..N`, the first or the last line
+          #   that is no comment (a comment starts with `#`, as bats writes
+          #   one). The result lines are numbered 1 to N in order.
+          # - A line that starts with `ok` or `not ok` and is no result line,
+          #   a line that starts with `Bail out!`, a failed test, and a
+          #   result with a `# TODO` directive (any case) fail the step.
+          #   Another directive makes the name unknown.
+          # - Each result line names a test of the files, and each test has
+          #   exactly one result line.
+          # - floors holds, for each file, the exact count of its tests that
+          #   pass without a skip in this mode (the builtin tests of
+          #   args.bats skip). A test added or unskipped: raise the count of
+          #   its file; a test removed or skipped on purpose: lower it, in
+          #   the same change. A count that differs in either direction
+          #   fails the step, and the line names floors.
           set -o pipefail
           floors='libraries/args.bats=149 libraries/trace.bats=14'
           check_tap() { # <TAP file> <floors: <.bats file>=<count>, blank between>
@@ -270,6 +281,27 @@ jobs:
             read -r -a kvs <<<"$2"
             for kv in "${kvs[@]}"; do files+=("${kv%%=*}"); done
             awk -v floors="$2" '
+              # The checks of the names, once, before the first TAP line
+              # (or in END for an empty output). stop ends the run with no
+              # TAP check.
+              function names_ok(   i, j, a) {
+                checked = 1
+                for (i = 1; i <= nn; i++) {
+                  a = names[i]
+                  if (a ~ /[$`\\]/) {
+                    printf "::error::a test name holds $, a backtick or a backslash, which bats expands: %s\n", a; stop = 1
+                  }
+                  if (index(tolower(a), " # skip") || index(tolower(a), " # todo")) {
+                    printf "::error::a test name holds a TAP directive (# skip or # todo, any case): %s\n", a; stop = 1
+                  }
+                  for (j = 1; j <= nn; j++) {
+                    if (j != i && index(names[j], a " # ") == 1) {
+                      printf "::error::the test name \"%s\" with \" # \" after it starts the test name \"%s\"\n", a, names[j]; stop = 1
+                    }
+                  }
+                }
+                return !stop
+              }
               BEGIN {
                 nf = split(floors, fl, " ")
                 for (i = 1; i <= nf; i++) { split(fl[i], kv, "="); order[i] = kv[1]; floor[kv[1]] = kv[2] }
@@ -277,12 +309,15 @@ jobs:
               FILENAME ~ /[.]bats$/ {
                 if ($0 ~ /^@test ".*" [{]$/) {
                   name = substr($0, 8, length($0) - 10)
-                  if (name in file) { printf "::error::two tests are named: %s\n", name; bad = 1 }
+                  if (name in file) { printf "::error::two tests are named: %s\n", name; stop = 1 }
+                  else names[++nn] = name
                   file[name] = FILENAME; total[FILENAME]++
                 }
                 next
               }
-              { last = FNR }
+              !checked && !names_ok() { exit }
+              $0 !~ /^#/ { if (!firstl) firstl = FNR; lastl = FNR }
+              /^Bail out!/ { printf "::error::bats stopped the run: %s\n", $0; bad = 1; next }
               /^1[.][.][0-9]+$/ { plans++; plan = substr($0, 4) + 0; planat = FNR; next }
               /^[0-9]+[.][.]/ { printf "::error::a plan line is not 1..N: %s\n", $0; bad = 1; next }
               /^(not )?ok/ {
@@ -295,29 +330,33 @@ jobs:
                 name = substr(line, length(num) + 2)
                 if (num + 0 != ++results) { printf "::error::result line %d has the number %d\n", results, num; bad = 1 }
                 if (failed) { printf "::error::a test failed: %s\n", $0; bad = 1 }
-                # A skip: the name, then " # skip" at the end or before a
-                # blank and the reason. A name that holds " # skip" stays a
-                # name: the part before the directive must name a test.
-                skip = 0
+                # A directive: the name, then " # skip" or " # todo" (any
+                # case) at the end or before a blank and the reason. The
+                # part before it must name a test; the checks of the names
+                # make that part unique.
+                dir = ""
                 if (!(name in file)) {
-                  off = 0
-                  while ((k = index(substr(name, off + 1), " # skip")) > 0) {
+                  low = tolower(name); off = 0
+                  while ((k = index(substr(low, off + 1), " # ")) > 0) {
                     cand = substr(name, 1, off + k - 1)
-                    after = substr(name, off + k + 7)
-                    if ((after == "" || after ~ /^ /) && (cand in file)) { name = cand; skip = 1; break }
+                    rest = substr(low, off + k + 3)
+                    if ((cand in file) && rest ~ /^(skip|todo)( |$)/) { name = cand; dir = substr(rest, 1, 4); break }
                     off += k
                   }
                 }
+                if (dir == "todo") { printf "::error::a result line has a TODO directive: %s\n", $0; bad = 1 }
                 if (!(name in file)) { printf "::error::a result line names no test of the files: %s\n", $0; bad = 1; next }
                 f = file[name]; ran[f]++
                 if (++seen[name] > 1) { printf "::error::a test has more than one result line: %s\n", name; bad = 1 }
-                if (!failed && !skip) passed[f]++
+                if (!failed && dir == "") passed[f]++
               }
               END {
+                if (!checked) names_ok()
+                if (stop) exit 1
                 if (plans != 1) {
                   printf "::error::the output has %d plan lines, not one\n", plans; bad = 1
-                } else if (planat != 1 && planat != last) {
-                  printf "::error::the plan is line %d of %d, not the first or the last line\n", planat, last; bad = 1
+                } else if (planat != firstl && planat != lastl) {
+                  printf "::error::the plan is line %d, and the first and the last line that is no comment are lines %d and %d\n", planat, firstl, lastl; bad = 1
                 } else if (results != plan) {
                   printf "::error::the plan is 1..%d, and %d result lines came\n", plan, results; bad = 1
                 }
@@ -326,8 +365,8 @@ jobs:
                   if (ran[f] + 0 != total[f] + 0 || total[f] + 0 == 0) {
                     printf "::error::%s: %d of its %d tests have a result line\n", f, ran[f], total[f]; bad = 1
                   }
-                  if (passed[f] + 0 < floor[f] + 0) {
-                    printf "::error::%s: %d tests passed without a skip, and the floor is %d\n", f, passed[f], floor[f]; bad = 1
+                  if (passed[f] + 0 != floor[f] + 0) {
+                    printf "::error::%s: %d tests passed without a skip, and floors in this step says %d: raise that count when a test was added or unskipped, lower it when one was removed or skipped on purpose\n", f, passed[f], floor[f]; bad = 1
                   }
                 }
                 exit bad
@@ -345,9 +384,9 @@ jobs:
           }
           check_tap "${RUNNER_TEMP}/bats-committed.tap" "${floors}"
           # The self-check of check_tap: it must fail each broken output
-          # below with its own error line, and pass the output whose test
-          # names hold " # skip". The error lines go to files, not to the
-          # log, so they make no annotation.
+          # below with its own error line, and pass the outputs that must
+          # pass. The error lines go to files, not to the log, so they make
+          # no annotation.
           _t="${RUNNER_TEMP}/bats-self-check"
           mkdir -p "${_t}"
           # The cases start from the output above with its plan line first,
@@ -378,10 +417,13 @@ jobs:
           }
           _n="$(grep -c '^@test ".*" {$' libraries/trace.bats)"
           _p="$(sed -n 's/^1[.][.]\([0-9][0-9]*\)$/\1/p' "${_r}")"
-          _l="$(( $(wc -l <"${_r}") ))"
           _a="${floors#*libraries/args.bats=}"
           _a="${_a%% *}"
+          _c="${floors#*libraries/trace.bats=}"
+          _c="${_c%% *}"
           _first="$(grep -m 1 '^ok ' "${_r}")"
+          _plain="$(grep -m 1 '^ok [0-9]* [^#]*$' "${_r}")"
+          _fix="raise that count when a test was added or unskipped, lower it when one was removed or skipped on purpose"
           # A runner that got only the first file name: the plan and an ok
           # line for each test of args.bats.
           {
@@ -389,8 +431,19 @@ jobs:
             sed -n 's/^@test "\(.*\)" {$/\1/p' libraries/args.bats | awk '{ printf "ok %d %s\n", NR, $0 }'
           } >"${_t}/first.tap"
           self_check first "::error::libraries/trace.bats: 0 of its ${_n} tests have a result line"
+          # Each test skipped, and each test of trace.bats skipped (its
+          # count alone must fail).
           sed -E 's/^ok ([0-9]+ .*)$/ok \1 # skip self-check/' "${_r}" >"${_t}/skip.tap"
-          self_check skip "::error::libraries/args.bats: 0 tests passed without a skip, and the floor is ${_a}"
+          self_check skip "::error::libraries/args.bats: 0 tests passed without a skip, and floors in this step says ${_a}: ${_fix}"
+          awk 'FILENAME ~ /[.]bats$/ { if ($0 ~ /^@test ".*" [{]$/) t[substr($0, 8, length($0) - 10)] = 1; next }
+               /^ok [0-9]+ / { n = $0; sub(/^ok [0-9]+ /, "", n); if (n in t) $0 = $0 " # skip self-check" } { print }' \
+            libraries/trace.bats "${_r}" >"${_t}/trace-skip.tap"
+          self_check trace-skip "::error::libraries/trace.bats: 0 tests passed without a skip, and floors in this step says ${_c}: ${_fix}"
+          # A count in floors below the real count (a stale count after a
+          # test was added) fails too.
+          cp "${_r}" "${_t}/stale-count.tap"
+          self_check stale-count "::error::libraries/trace.bats: ${_c} tests passed without a skip, and floors in this step says $(( _c - 1 )): ${_fix}" \
+            "libraries/args.bats=${_a} libraries/trace.bats=$(( _c - 1 ))"
           sed '0,/^ok /s//not ok /' "${_r}" >"${_t}/failed.tap"
           self_check failed "::error::a test failed: not ${_first}"
           # A failed result after the expected ones, with the plan as it is
@@ -399,26 +452,64 @@ jobs:
           self_check extra "::error::the plan is 1..${_p}, and $(( _p + 1 )) result lines came"
           sed "s/^1[.][.]${_p}\$/1..$(( _p + 1 ))/" "${_t}/extra.tap" >"${_t}/extra-plan.tap"
           self_check extra-plan "::error::a test failed: not ok $(( _p + 1 )) a test that no file names"
-          # A gap in the numbers, a number twice, a line that starts with ok
-          # but is no result line, a second plan line, a plan line between
-          # the results.
+          # A gap in the numbers, a number twice, the name of result 1 on
+          # result 2 (the numbers in order), a line that starts with ok but
+          # is no result line, a second plan line, a plan line between the
+          # results.
           sed -E '/^(not )?ok 5 /d' "${_r}" >"${_t}/gap.tap"
           self_check gap "::error::result line 5 has the number 6"
           sed -E 's/^(not )?ok 6 /\1ok 5 /' "${_r}" >"${_t}/repeat.tap"
           self_check repeat "::error::result line 6 has the number 5"
+          _one="$(sed -n 's/^ok 1 //p' "${_r}")"
+          awk -v one="${_one}" '/^(not )?ok 2 / { $0 = ($0 ~ /^not /) ? "not ok 2 " one : "ok 2 " one } { print }' "${_r}" >"${_t}/same-name.tap"
+          self_check same-name "::error::a test has more than one result line: ${_one%% # skip*}"
           { cat "${_r}"; echo "ok seven a line with no number"; } >"${_t}/malformed.tap"
           self_check malformed "::error::a line that starts with ok or not ok is not a result line: ok seven a line with no number"
           { cat "${_r}"; echo "1..${_p}"; } >"${_t}/two-plans.tap"
           self_check two-plans "::error::the output has 2 plan lines, not one"
           awk -v p="1..${_p}" 'NR == 1 { next } { print } NR == 6 { print p }' "${_r}" >"${_t}/middle.tap"
-          self_check middle "::error::the plan is line 6 of ${_l}, not the first or the last line"
-          # Test names that hold " # skip": a pass is no skip, and a skip
-          # of such a name is a skip.
-          printf '%s\n' '@test "sample # skipper" {' '}' '@test "other" {' '}' '@test "third" {' '}' >"${_t}/names.bats"
-          printf '%s\n' '1..3' 'ok 1 sample # skipper' 'ok 2 other # skip a reason' 'ok 3 third # skip' >"${_t}/names-pass.tap"
+          read -r _fl _ll < <(awk '!/^#/ { if (!f) f = NR; l = NR } END { print f, l }' "${_t}/middle.tap")
+          self_check middle "::error::the plan is line 6, and the first and the last line that is no comment are lines ${_fl} and ${_ll}"
+          # Comment lines before a plan that comes first, and after a plan
+          # that comes last: both outputs pass.
+          { echo "# a comment"; cat "${_r}"; echo "# a comment"; } >"${_t}/comments-first.tap"
+          self_pass comments-first "${floors}"
+          { grep -vE '^1[.][.]' "${_r}"; echo "1..${_p}"; echo "# a comment"; } >"${_t}/comments-last.tap"
+          self_pass comments-last "${floors}"
+          # A Bail out! line after the results, and a TODO directive on a
+          # result.
+          { cat "${_r}"; echo "Bail out! broken"; } >"${_t}/bail-out.tap"
+          self_check bail-out "::error::bats stopped the run: Bail out! broken"
+          sed '0,/^ok [0-9]* [^#]*$/s//& # TODO not done/' "${_r}" >"${_t}/todo.tap"
+          self_check todo "::error::a result line has a TODO directive: ${_plain} # TODO not done"
+          # A directive that is no skip and no TODO (here "# skipper") leaves
+          # the whole text as the name, which no file has.
+          sed '0,/^ok [0-9]* [^#]*$/s//& # skipper/' "${_r}" >"${_t}/directive.tap"
+          self_check directive "::error::a result line names no test of the files: ${_plain} # skipper"
+          # Test names: a name that holds " # " with no directive after it
+          # is a name, also when its result is a skip; two names of which
+          # one, with " # " after it, starts the other fail before the TAP
+          # is read; so does a name that bats expands; two unrelated names
+          # pass.
+          printf '%s\n' '@test "sample # note" {' '}' '@test "other" {' '}' '@test "third" {' '}' >"${_t}/names.bats"
+          printf '%s\n' '1..3' 'ok 1 sample # note' 'ok 2 other # skip a reason' 'ok 3 third # skip' >"${_t}/names-pass.tap"
           self_pass names-pass "${_t}/names.bats=1"
-          printf '%s\n' '1..3' 'ok 1 sample # skipper # skip a reason' 'ok 2 other # skip' 'ok 3 third # skip' >"${_t}/names-skip.tap"
-          self_check names-skip "::error::${_t}/names.bats: 0 tests passed without a skip, and the floor is 1" "${_t}/names.bats=1"
+          printf '%s\n' '1..3' 'ok 1 sample # note # skip a reason' 'ok 2 other # skip' 'ok 3 third # skip' >"${_t}/names-skip.tap"
+          self_check names-skip "::error::${_t}/names.bats: 0 tests passed without a skip, and floors in this step says 1: ${_fix}" "${_t}/names.bats=1"
+          printf '%s\n' '@test "sample" {' '}' '@test "sample # skip detail" {' '}' >"${_t}/pair.bats"
+          printf '%s\n' '1..2' 'ok 1 sample # skip detail' 'ok 2 sample # skip detail # skip' >"${_t}/pair.tap"
+          self_check pair '::error::the test name "sample" with " # " after it starts the test name "sample # skip detail"' "${_t}/pair.bats=1"
+          if grep -qvE '^::error::(a test name holds|the test name ")' "${_t}/pair.out"; then
+            echo "::error::check_tap read the TAP of the output 'pair' of its self-check after the checks of its names failed. Its lines:"
+            sed 's/^::error:://' "${_t}/pair.out"
+            exit 1
+          fi
+          printf '%s\n' '@test "a $HOME b" {' '}' >"${_t}/expand.bats"
+          printf '%s\n' '1..1' 'ok 1 a $HOME b' >"${_t}/expand.tap"
+          self_check expand '::error::a test name holds $, a backtick or a backslash, which bats expands: a $HOME b' "${_t}/expand.bats=1"
+          printf '%s\n' '@test "alpha" {' '}' '@test "beta" {' '}' >"${_t}/control.bats"
+          printf '%s\n' '1..2' 'ok 1 alpha' 'ok 2 beta # skip' >"${_t}/control.tap"
+          self_pass control "${_t}/control.bats=1"
       - name: Minify
         run: |
           # Keep the committed argsh.min.sh. The check at the end of this

@@ -217,8 +217,10 @@ setup_file() {
   # checks for the stub that trace.sh defines last (trace.sh is the end of
   # the bundle): only a full read defines it. A return after that stub
   # still escapes both forms, so with BATS_LOAD the bundle also runs as a
-  # script with a command, as the CI image runs it: the command must give
-  # its line.
+  # script, as the CI image runs it: with --version (the version line),
+  # and with a script file, which goes through the normal dispatch of
+  # argsh::shebang (the line of the file). A return after the loop of the
+  # flags of argsh::shebang passes the first run, but not the second.
   local _tmp _script
   _tmp="$(mktemp -d)"
   _script="${_tmp}/joined.sh"
@@ -258,6 +260,14 @@ setup_file() {
     assert "${status}" -eq 0
     grep -qE '^argsh [^ ]+ [(][^ ]+[)]$' "${stdout}" || {
       echo "the bundle as a script gave no version line"; cat "${stdout}" "${stderr}"; false
+    }
+    printf '%s\n' 'echo "dispatched: $*"' >"${_tmp}/hello.sh"
+    status=0
+    env -u ARGSH_TRACE ARGSH_NO_AUTO_DOWNLOAD=1 ARGSH_BUILTIN=0 \
+      bash "$(realpath "${BATS_LOAD}")" --no-builtin "${_tmp}/hello.sh" one two >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    grep -qx 'dispatched: one two' "${stdout}" || {
+      echo "the bundle as a script gave no line for a script file"; cat "${stdout}" "${stderr}"; false
     }
   fi
 
