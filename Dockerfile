@@ -153,8 +153,11 @@ RUN set -eux \
   && apt-get autoremove -y \
   && rm -rf /var/lib/apt/lists/*
 
-# lint
-COPY --from=koalaman/shellcheck:stable /bin/shellcheck /usr/local/bin/shellcheck
+# lint: an exact release and its digest. A floating tag (stable) took a
+# new release with new checks between two runs, and the lint of unchanged
+# code failed. Bump the version and the digest together, then fix what the
+# new release finds.
+COPY --from=koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149 /bin/shellcheck /usr/local/bin/shellcheck
 
 # tools
 COPY --from=ghcr.io/jqlang/jq:1.8.1 /jq /usr/local/bin/jq
@@ -207,8 +210,11 @@ RUN set -eux \
       /usr/local/lib/bats-assert/.git \
       /usr/local/lib/bats-file/.git
 
-# lint
-COPY --from=koalaman/shellcheck:stable /bin/shellcheck /usr/local/bin/shellcheck
+# lint: an exact release and its digest. A floating tag (stable) took a
+# new release with new checks between two runs, and the lint of unchanged
+# code failed. Bump the version and the digest together, then fix what the
+# new release finds.
+COPY --from=koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149 /bin/shellcheck /usr/local/bin/shellcheck
 
 # tools
 COPY --from=ghcr.io/jqlang/jq:1.8.1 /jq /usr/local/bin/jq

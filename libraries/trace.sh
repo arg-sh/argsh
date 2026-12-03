@@ -25,18 +25,25 @@ if [[ -z "${ARGSH_TRACE:-}" ]]; then
   # Without functrace, a sourced file cannot see or remove the DEBUG trap,
   # so this also covers that trap.
   __ARGSH_TRACE_FILE=""
-  # Remove a DEBUG or EXIT trap only if it is exactly the trap that
-  # __argsh_trace_init set and its hook is still the hook of this file.
-  # A trap that the script set or changed stays, also if it calls a hook.
+  # Remove a DEBUG or EXIT trap only if its action is exactly the action
+  # that __argsh_trace_init set and its hook is still the hook of this
+  # file. The check compares text, so it keeps a trap whose action or hook
+  # differs. A trap that the script set again with the same action, while
+  # the hook is unchanged, is removed like the trap of the init.
   # Each check runs only if its hook exists, so a normal source with
   # tracing off does not start a subshell here.
   if declare -F __argsh_trace_debug_hook >/dev/null &&
     [[ "$(trap -p DEBUG)" == "trap -- '__argsh_trace_debug_hook' DEBUG" ]] &&
     [[ "$(declare -f __argsh_trace_debug_hook)" == "${__ARGSH_TRACE_HOOK_DEBUG:-}" ]]; then
     trap - DEBUG
-    # If __argsh_trace_init turned functrace on, the stop turns it off,
-    # also if the script needs it later. A script that needs functrace
-    # after a stop must set it again.
+    # The stop turns functrace off only when __argsh_trace_init turned it
+    # on and the DEBUG trap and its hook are still those of this file (the
+    # check above). With a wrapped hook or another DEBUG action, functrace
+    # stays on, and the line after this block forgets that the init turned
+    # it on. The shell cannot tell a set -T (set -o functrace) of the
+    # script after the start from the one of the init, so the stop also
+    # turns off a set -T that the script ran after the start. A script
+    # that needs functrace after the stop runs set -T again after it.
     (( ! ${__ARGSH_TRACE_FUNCTRACE:-0} )) || set +o functrace
   fi
   __ARGSH_TRACE_FUNCTRACE=0
@@ -127,50 +134,60 @@ else
 
   # ── DEBUG trap ──────────────────────────────────────────────────────────
 
-  __argsh_trace_debug_hook() {
-    # The trace is off after a stop.
-    [[ -n "${__ARGSH_TRACE_FILE:-}" ]] || return 0
-    # Only trace at function boundaries: FUNCNAME[0] is this hook,
-    # FUNCNAME[1] is the calling context. Track depth changes.
-    local _depth=$(( ${#FUNCNAME[@]} - 2 ))  # subtract hook + main
-    (( _depth >= 0 )) || _depth=0
+  # A source with ARGSH_TRACE set defines a hook only while it is the hook
+  # of this file, or not defined yet. Each definition saves its text: the
+  # stop removes a trap of __argsh_trace_init only while its hook is still
+  # that text. A hook that the script replaced (for example a wrapper that
+  # runs a cleanup and then calls the hook of this file) stays, also when
+  # the script sources this file again with ARGSH_TRACE set.
+  if ! declare -F __argsh_trace_debug_hook >/dev/null ||
+    [[ "$(declare -f __argsh_trace_debug_hook)" == "${__ARGSH_TRACE_HOOK_DEBUG:-}" ]]; then
+    __argsh_trace_debug_hook() {
+      # The trace is off after a stop.
+      [[ -n "${__ARGSH_TRACE_FILE:-}" ]] || return 0
+      # Only trace at function boundaries: FUNCNAME[0] is this hook,
+      # FUNCNAME[1] is the calling context. Track depth changes.
+      local _depth=$(( ${#FUNCNAME[@]} - 2 ))  # subtract hook + main
+      (( _depth >= 0 )) || _depth=0
 
-    # Skip internal trace functions to avoid recursion.
-    case "${FUNCNAME[1]:-}" in
-      __argsh_trace_*) return 0 ;;
-    esac
+      # Skip internal trace functions to avoid recursion.
+      case "${FUNCNAME[1]:-}" in
+        __argsh_trace_*) return 0 ;;
+      esac
 
-    local _func="${FUNCNAME[1]:-main}"
-    local _now
+      local _func="${FUNCNAME[1]:-main}"
+      local _now
 
-    if (( _depth > __ARGSH_TRACE_DEPTH )); then
-      # Function entry
-      _now="$(__argsh_trace_ms)"
-      __ARGSH_TRACE_STACK+=("${_func}:${_now}")
-      __ARGSH_TRACE_DEPTH=${_depth}
-      (( ++__ARGSH_TRACE_STEP ))
-      local _indent=""
-      local _i
-      for (( _i=0; _i < _depth; _i++ )); do _indent+="  "; done
-      __argsh_trace_write "${_indent}- **[${__ARGSH_TRACE_STEP}]** \`${_func}\` enter (+$(( _now - __ARGSH_TRACE_START ))ms)"
-    elif (( _depth < __ARGSH_TRACE_DEPTH )); then
-      # Function exit — pop stack entries until we match depth
-      _now="$(__argsh_trace_ms)"
-      while (( ${#__ARGSH_TRACE_STACK[@]} > _depth )); do
-        local _top="${__ARGSH_TRACE_STACK[-1]}"
-        unset '__ARGSH_TRACE_STACK[-1]'
-        local _top_func="${_top%%:*}"
-        local _top_start="${_top##*:}"
-        local _elapsed=$(( _now - _top_start ))
+      if (( _depth > __ARGSH_TRACE_DEPTH )); then
+        # Function entry
+        _now="$(__argsh_trace_ms)"
+        __ARGSH_TRACE_STACK+=("${_func}:${_now}")
+        __ARGSH_TRACE_DEPTH=${_depth}
+        (( ++__ARGSH_TRACE_STEP ))
         local _indent=""
-        local _d=$(( ${#__ARGSH_TRACE_STACK[@]} + 1 ))
         local _i
-        for (( _i=0; _i < _d; _i++ )); do _indent+="  "; done
-        __argsh_trace_write "${_indent}- \`${_top_func}\` exit (${_elapsed}ms)"
-      done
-      __ARGSH_TRACE_DEPTH=${_depth}
-    fi
-  }
+        for (( _i=0; _i < _depth; _i++ )); do _indent+="  "; done
+        __argsh_trace_write "${_indent}- **[${__ARGSH_TRACE_STEP}]** \`${_func}\` enter (+$(( _now - __ARGSH_TRACE_START ))ms)"
+      elif (( _depth < __ARGSH_TRACE_DEPTH )); then
+        # Function exit — pop stack entries until we match depth
+        _now="$(__argsh_trace_ms)"
+        while (( ${#__ARGSH_TRACE_STACK[@]} > _depth )); do
+          local _top="${__ARGSH_TRACE_STACK[-1]}"
+          unset '__ARGSH_TRACE_STACK[-1]'
+          local _top_func="${_top%%:*}"
+          local _top_start="${_top##*:}"
+          local _elapsed=$(( _now - _top_start ))
+          local _indent=""
+          local _d=$(( ${#__ARGSH_TRACE_STACK[@]} + 1 ))
+          local _i
+          for (( _i=0; _i < _d; _i++ )); do _indent+="  "; done
+          __argsh_trace_write "${_indent}- \`${_top_func}\` exit (${_elapsed}ms)"
+        done
+        __ARGSH_TRACE_DEPTH=${_depth}
+      fi
+    }
+    __ARGSH_TRACE_HOOK_DEBUG="$(declare -f __argsh_trace_debug_hook)"
+  fi
 
   # ── :args integration ───────────────────────────────────────────────────
 
@@ -234,28 +251,27 @@ else
 
   # ── EXIT trap ───────────────────────────────────────────────────────────
 
-  __argsh_trace_exit_hook() {
-    local _exit_code="${1:-$?}"
-    # The trace is off after a stop.
-    [[ -n "${__ARGSH_TRACE_FILE:-}" ]] || return 0
-    local _now
-    _now="$(__argsh_trace_ms)"
-    local _elapsed=$(( _now - __ARGSH_TRACE_START ))
+  # Defined once, as the DEBUG hook above.
+  if ! declare -F __argsh_trace_exit_hook >/dev/null ||
+    [[ "$(declare -f __argsh_trace_exit_hook)" == "${__ARGSH_TRACE_HOOK_EXIT:-}" ]]; then
+    __argsh_trace_exit_hook() {
+      local _exit_code="${1:-$?}"
+      # The trace is off after a stop.
+      [[ -n "${__ARGSH_TRACE_FILE:-}" ]] || return 0
+      local _now
+      _now="$(__argsh_trace_ms)"
+      local _elapsed=$(( _now - __ARGSH_TRACE_START ))
 
-    # A failed write must not change the exit status of the script.
-    {
-      echo ""
-      echo "## Summary"
-      echo ""
-      echo "- **Steps**: ${__ARGSH_TRACE_STEP}"
-      echo "- **Duration**: ${_elapsed}ms"
-      echo "- **Exit code**: ${_exit_code}"
-    } 2>/dev/null >> "${__ARGSH_TRACE_FILE}" || :
-  }
-
-  # The hooks as bash prints them. A stop removes a trap of
-  # __argsh_trace_init only while its hook is still this one, and not a
-  # wrapper that the script defined.
-  __ARGSH_TRACE_HOOK_DEBUG="$(declare -f __argsh_trace_debug_hook)"
-  __ARGSH_TRACE_HOOK_EXIT="$(declare -f __argsh_trace_exit_hook)"
+      # A failed write must not change the exit status of the script.
+      {
+        echo ""
+        echo "## Summary"
+        echo ""
+        echo "- **Steps**: ${__ARGSH_TRACE_STEP}"
+        echo "- **Duration**: ${_elapsed}ms"
+        echo "- **Exit code**: ${_exit_code}"
+      } 2>/dev/null >> "${__ARGSH_TRACE_FILE}" || :
+    }
+    __ARGSH_TRACE_HOOK_EXIT="$(declare -f __argsh_trace_exit_hook)"
+  fi
 fi

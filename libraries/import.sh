@@ -107,7 +107,7 @@ import::_resolve_scripts() {
   [[ -f "${_s}" ]] || return 0
   local _dir _line
   [[ "${_s}" == */* ]] && _dir="${_s%/*}" || _dir="."
-  _line="$(head -20 "${_s}" | grep -m1 '^# argsh source=' 2>/dev/null)" || return 0
+  _line="$(grep -m1 '^# argsh source=' < <(head -20 "${_s}") 2>/dev/null)" || return 0
   local _path="${_line#*=}"
   _path="${_path#"${_path%%[![:space:]]*}"}"  # trim all leading whitespace
   _path="${_path%"${_path##*[![:space:]]}"}"  # trim all trailing whitespace
