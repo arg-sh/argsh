@@ -37,10 +37,11 @@ setup_file() {
   # BATS_LOAD, a test that sources "${TRACE_LIB}/trace.sh" must get the
   # bundle, in pure bash. A bundle with argsh::main but without a working
   # trace passes that check, so a function that runs after the start of
-  # a trace must also write its enter line to the trace file.
-  local _tmp _trace
-  _tmp="$(mktemp -d)"
-  _trace="${_tmp}/trace.md"
+  # a trace must also write its enter line to the trace file. The trace
+  # file is in BATS_TEST_TMPDIR: bats removes that folder after the test,
+  # also when an assertion fails.
+  local _trace
+  _trace="${BATS_TEST_TMPDIR:?}/trace.md"
   (
     unset ARGSH_TRACE
     source "${TRACE_LIB}/trace.sh"
@@ -64,7 +65,6 @@ setup_file() {
   grep -qF '`_sentinel_fn` enter' "${_trace}" || {
     echo "the trace has no enter line of _sentinel_fn"; cat "${_trace}"; false
   }
-  rm -rf "${_tmp}"
 }
 
 # ---------------------------------------------------------------------------
@@ -215,7 +215,10 @@ setup_file() {
   # BATS_LOAD, the joined part is a source of the bundle, and an early
   # return of the bundle still reaches the next line. So the script also
   # checks for the stub that trace.sh defines last (trace.sh is the end of
-  # the bundle): only a full read defines it.
+  # the bundle): only a full read defines it. A return after that stub
+  # still escapes both forms, so with BATS_LOAD the bundle also runs as a
+  # script with a command, as the CI image runs it: the command must give
+  # its line.
   local _tmp _script
   _tmp="$(mktemp -d)"
   _script="${_tmp}/joined.sh"
@@ -244,6 +247,19 @@ setup_file() {
   assert "${status}" -eq 0
   contains "after trace.sh" stdout
   contains "trace.sh ran to its end" stdout
+
+  # The bundle as a script: its last line runs argsh::shebang with the
+  # words of the script. A return or an exit before that line ends it
+  # with no version line.
+  if [[ -n "${BATS_LOAD:-}" ]]; then
+    status=0
+    env -u ARGSH_TRACE ARGSH_NO_AUTO_DOWNLOAD=1 ARGSH_BUILTIN=0 \
+      bash "$(realpath "${BATS_LOAD}")" --version >"${stdout}" 2>"${stderr}" || status=$?
+    assert "${status}" -eq 0
+    grep -qE '^argsh [^ ]+ [(][^ ]+[)]$' "${stdout}" || {
+      echo "the bundle as a script gave no version line"; cat "${stdout}" "${stderr}"; false
+    }
+  fi
 
   rm -rf "${_tmp}"
 }
