@@ -166,7 +166,7 @@ argsh::builtin::download() {
 
   # Detect libc: musl systems (Alpine) need the musl-linked .so
   local _libc=""
-  if command -v ldd &>/dev/null && ldd --version 2>&1 | grep -qi musl; then
+  if command -v ldd &>/dev/null && grep -qi musl < <(ldd --version 2>&1); then
     _libc="-musl"
   fi
   local _asset="argsh-linux${_libc}-${_arch}.so"
@@ -669,7 +669,7 @@ argsh::lib::_curl_fallback() {
   local _arch _libc="" _suffix
   _arch="$(argsh::builtin::arch 2>/dev/null)" || _arch=""
   if [[ -n "${_arch}" ]]; then
-    command -v ldd &>/dev/null && ldd --version 2>&1 | grep -qi musl && _libc="-musl"
+    command -v ldd &>/dev/null && grep -qi musl < <(ldd --version 2>&1) && _libc="-musl"
     _suffix="-linux${_libc}-${_arch}.so"
     local _so _canonical
     for _so in "${_dest}"/*-linux-*.so; do
@@ -1557,7 +1557,7 @@ argsh::minify() {
     }
     # Drop-in replacements like renvsubst reject the GNU SHELL-FORMAT
     # argument ("Unknown flag") — name the culprit instead of failing cryptic.
-    envsubst --version 2>/dev/null | grep -q "GNU gettext" || {
+    grep -q "GNU gettext" < <(envsubst --version 2>/dev/null) || {
       echo "argsh: $(command -v envsubst) is not GNU envsubst; -t/--template needs the gettext one (install gettext or fix PATH)" >&2
       exit 1
     }
